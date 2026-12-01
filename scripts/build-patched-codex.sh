@@ -18,6 +18,8 @@ INSTALL_DIR="${INSTALL_DIR:-${BRIDGE_HOME}/bin}"
 INSTALL_BIN="${INSTALL_DIR}/codex"
 
 export PATH="${HOME}/.cargo/bin:${PATH}"
+# Avoid libgit2 SecureTransport failures fetching googlesource.com submodules on macOS.
+export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "error: cargo not found. Install rustup first: https://rustup.rs" >&2

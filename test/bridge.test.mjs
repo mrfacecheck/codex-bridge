@@ -1,7 +1,7 @@
 /** Deterministic offline regression suite for codex-bridge via stub-codex. */
 import { test, before, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, rmSync, unlinkSync, mkdtempSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, rmSync, unlinkSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnBridge, makeRepo, git, waitFor, setStubControl as _setStubControl } from "./helpers.mjs";
@@ -47,7 +47,12 @@ test("doctor reports healthy with stub codex", async () => {
 	assert.equal(r.bridge_home, bridgeHome);
 	assert.equal(r.bridge_home_writable, true);
 	assert.equal(typeof r.active_worktrees, "number");
-	assert.equal(r.max_wait_seconds, 240);
+	assert.equal(typeof r.active_workspaces, "number");
+	assert.equal(typeof r.legacy_worktrees, "number");
+	assert.equal(r.max_wait_seconds, 3600);
+	assert.equal(r.max_wait_source, "default");
+	assert.equal(r.wait_keepalive, "mcp_progress_notifications");
+	assert.equal(typeof r.durable_state?.breakdown_mb?.runs, "number");
 	assert.equal(r.default_idle_timeout_seconds, null);
 	assert.equal(r.default_idle_attention_seconds, 900);
 	assert.equal(r.default_wall_timeout_seconds, null);
@@ -349,6 +354,7 @@ test("CODEX_BRIDGE_MAX_WAIT_SECONDS caps doctor max_wait_seconds and poll sugges
 	try {
 		const doc = await b.call("codex_sessions", { action: "doctor" });
 		assert.equal(doc.max_wait_seconds, 45);
+		assert.equal(doc.max_wait_source, "env");
 		setStubControl({ mode: "hang" });
 		const run = await b.call("codex_exec", { task: "hang briefly", cwd: repo, isolation: "worktree", execution_mode: "async" });
 		const st = await b.call("codex_sessions", { action: "get", run_id: run.run_id, view: "status" });
@@ -594,4 +600,77 @@ test("explicit opt-in wall timeout still caps active runs with wall_timeout hint
 	assert.equal(r.timeout, 2);
 	assert.equal(r.idle_timeout, 60);
 	await bridge.call("codex_sessions", { action: "cleanup", run_id: r.run_id });
+});
+
+test("MCP notifications/progress keepalives stream during wait_seconds and CODEX_BRIDGE_MAX_WAIT_SECONDS=0 stays uncapped", async () => {
+	const b = spawnBridge({
+		CODEX_BRIDGE_HOME: bridgeHome,
+		CODEX_BRIDGE_MAX_WAIT_SECONDS: "0",
+		CODEX_BRIDGE_PROGRESS_INTERVAL_MS: "600",
+	});
+	await b.init();
+	try {
+		const doc = await b.call("codex_sessions", { action: "doctor" });
+		assert.equal(doc.max_wait_seconds, 3600);
+		assert.equal(doc.max_wait_source, "default");
+
+		setStubControl({ mode: "hang" });
+		const run = await b.call("codex_exec", { task: "emit progress keepalives", cwd: repo, isolation: "worktree", execution_mode: "async" });
+		b.notifications.length = 0;
+
+		const st = await b.call(
+			"codex_sessions",
+			{ action: "get", run_id: run.run_id, view: "status", wait_seconds: 2 },
+			{ progressToken: "tok-keepalive-1" },
+		);
+		assert.equal(st.review_ready, false);
+		const progNotes = b.notifications.filter((n) => n.method === "notifications/progress" && n.params?.progressToken === "tok-keepalive-1");
+		assert.ok(progNotes.length >= 1, `expected >=1 MCP progress notifications, got ${progNotes.length}`);
+		assert.equal(progNotes[0].params.total, 2);
+		assert.equal(typeof progNotes[0].params.message, "string");
+
+		await b.call("codex_sessions", { action: "stop", run_id: run.run_id });
+		await b.call("codex_sessions", { action: "get", run_id: run.run_id, view: "status", wait_seconds: 15 });
+		await b.call("codex_sessions", { action: "cleanup", run_id: run.run_id });
+	} finally {
+		b.close();
+	}
+});
+
+test("action=gc sweeps legacy wt/, stray non-UUID files, dead pointers, and doctor reports honest recursive disk stats", async () => {
+	const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+
+	// Seed a stray non-UUID file in runs/ (like `.w`)
+	const strayRunFile = join(bridgeHome, "runs", ".w");
+	writeFileSync(strayRunFile, "stray");
+	utimesSync(strayRunFile, oldTime, oldTime);
+
+	// Seed a legacy v2 worktree in wt/ whose parent repo no longer exists
+	const legacyWtDir = join(bridgeHome, "wt", "legacy-orphan-wt");
+	mkdirSync(legacyWtDir, { recursive: true });
+	writeFileSync(join(legacyWtDir, ".git"), "gitdir: /nonexistent/cb-test-gone/.git/worktrees/legacy-orphan-wt\n");
+	writeFileSync(join(legacyWtDir, "BIG.bin"), Buffer.alloc(64 * 1024, 1));
+
+	// Seed a stale project pointer referencing a nonexistent run
+	mkdirSync(join(bridgeHome, "projects"), { recursive: true });
+	const staleProj = join(bridgeHome, "projects", "deadproj.json");
+	writeFileSync(staleProj, JSON.stringify({ gitRoot: "/gone", runId: "00000000-0000-4000-8000-000000000000", updatedAt: oldTime.toISOString() }));
+
+	// Doctor before GC must see the legacy worktree and never report ".w" as oldest_run
+	const docBefore = await bridge.call("codex_sessions", { action: "doctor" });
+	assert.ok(docBefore.legacy_worktrees >= 1);
+	assert.notEqual(docBefore.durable_state.oldest_run, ".w");
+	assert.ok(docBefore.durable_state.disk_bytes >= 64 * 1024);
+
+	// Run on-demand GC
+	const gcRes = await bridge.call("codex_sessions", { action: "gc" });
+	assert.ok(gcRes.removedLegacyWorktrees >= 1, JSON.stringify(gcRes));
+	assert.ok(gcRes.removedProjects >= 1, JSON.stringify(gcRes));
+	assert.ok(gcRes.reclaimedBytes >= 64 * 1024, JSON.stringify(gcRes));
+	assert.equal(existsSync(legacyWtDir), false);
+	assert.equal(existsSync(strayRunFile), false);
+	assert.equal(existsSync(staleProj), false);
+
+	const docAfter = await bridge.call("codex_sessions", { action: "doctor" });
+	assert.equal(docAfter.legacy_worktrees, 0);
 });

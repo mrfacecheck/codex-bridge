@@ -1,8 +1,8 @@
 import {
   mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync,
-  statSync, renameSync, chmodSync, openSync, closeSync, fsyncSync, unlinkSync,
+  statSync, lstatSync, renameSync, chmodSync, openSync, closeSync, fsyncSync, unlinkSync,
 } from "fs";
-import { execFile, execFileSync } from "child_process";
+import { execFile, execFileSync, spawnSync } from "child_process";
 import { createHash, randomBytes, randomUUID } from "crypto";
 import { homedir } from "os";
 import path from "path";
@@ -603,21 +603,106 @@ export function findPendingAppliesForTarget(targetHash: string): ApplyIntent[] {
   );
 }
 
+// ── Recursive Size & Shadow Cache Pruning ────────────────────────
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHADOW_REBUILDABLE_DIRS = ["cache", "plugins", "tmp", "shell_snapshots"] as const;
+
+/** Symlink-safe recursive byte count (never follows symlinks like auth.json). */
+export function dirSizeBytes(targetPath: string, maxDepth = 12): number {
+  let st;
+  try { st = lstatSync(targetPath); } catch { return 0; }
+  if (st.isSymbolicLink()) return 0;
+  if (!st.isDirectory()) return st.size;
+  if (maxDepth <= 0) return 0;
+  let total = 0;
+  let entries;
+  try { entries = readdirSync(targetPath, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) {
+    if (e.isSymbolicLink()) continue;
+    const child = path.join(targetPath, e.name);
+    if (e.isDirectory()) total += dirSizeBytes(child, maxDepth - 1);
+    else { try { total += lstatSync(child).size; } catch {} }
+  }
+  return total;
+}
+
+function isInsideBridgeBase(target: string): boolean {
+  const rel = path.relative(path.resolve(BASE_DIR), path.resolve(target));
+  return Boolean(rel && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * Remove strictly rebuildable cache subdirectories (cache/, plugins/, tmp/, shell_snapshots/)
+ * from a shadow mcp-home while preserving config.toml, auth.json, rules/, sessions/, and sqlite
+ * state needed for codex_resume.
+ */
+export function pruneShadowHomeCaches(mcpHome?: string): { prunedDirs: number; reclaimedBytes: number } {
+  if (!mcpHome || path.basename(mcpHome) !== "mcp-home" || !isInsideBridgeBase(mcpHome)) {
+    return { prunedDirs: 0, reclaimedBytes: 0 };
+  }
+  if (!existsSync(mcpHome)) return { prunedDirs: 0, reclaimedBytes: 0 };
+  let prunedDirs = 0;
+  let reclaimedBytes = 0;
+  for (const sub of SHADOW_REBUILDABLE_DIRS) {
+    const p = path.join(mcpHome, sub);
+    if (!existsSync(p)) continue;
+    reclaimedBytes += dirSizeBytes(p);
+    try { rmSync(p, { recursive: true, force: true }); prunedDirs++; } catch {}
+  }
+  return { prunedDirs, reclaimedBytes };
+}
+
+/** Remove an entire shadow mcp-home once its workspace has been cleaned (non-resumable). */
+export function removeShadowMcpHome(workspaceId: string): number {
+  const p = path.join(workspaceDir(workspaceId), "mcp-home");
+  if (!isInsideBridgeBase(p) || !existsSync(p)) return 0;
+  const bytes = dirSizeBytes(p);
+  try { rmSync(p, { recursive: true, force: true }); return bytes; } catch { return 0; }
+}
+
+function parseLegacyWtGitDir(wtPath: string): string | null {
+  try {
+    const dotGit = path.join(wtPath, ".git");
+    if (!lstatSync(dotGit).isFile()) return null;
+    const txt = readFileSync(dotGit, "utf8");
+    const m = txt.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+    if (!m) return null;
+    return path.isAbsolute(m[1]) ? m[1] : path.resolve(wtPath, m[1]);
+  } catch {
+    return null;
+  }
+}
+
 // ── Session-Rooted Garbage Collection ────────────────────────────
 export interface GcSummary {
   removedRuns: number;
   removedWorkspaces: number;
+  removedLegacyWorktrees: number;
+  removedSessions: number;
+  removedProjects: number;
+  removedApplies: number;
+  removedTombstones: number;
+  removedIdempotency: number;
+  removedStaleLocks: number;
+  prunedCacheDirs: number;
+  reclaimedBytes: number;
   preservedRoots: { activeRuns: number; workspaces: number; pendingApplies: number };
 }
 
 export function runRootedGc(maxAgeMs = 7 * 24 * 60 * 60 * 1000): GcSummary {
   ensureDir(RUNS_DIR);
   const now = Date.now();
+  const tombstoneMaxAgeMs = Math.max(maxAgeMs * 4, 30 * 24 * 60 * 60 * 1000);
 
   const protectedRuns = new Set<string>();
   const protectedWorkspaces = new Set<string>();
+  const activeWorkspaces = new Set<string>();
+  const protectedLegacyWts = new Set<string>();
   const protectedMcpHomes = new Set<string>();
   let activeRuns = 0;
+  let removedStaleLocks = 0;
+  let prunedCacheDirs = 0;
+  let reclaimedBytes = 0;
 
   // Root 1: Pending applies protect their run & workspace unconditionally
   const pendingApplies = listApplyIntents().filter((a) => a.status === "PREPARED" || a.status === "CONFLICT_DURING_RECOVERY");
@@ -626,91 +711,314 @@ export function runRootedGc(maxAgeMs = 7 * 24 * 60 * 60 * 1000): GcSummary {
     protectedWorkspaces.add(a.workspaceId);
   }
 
-  // Root 2: Active or unknown leases protect their run
+  // Root 2: Active or unknown leases protect their run & workspace; prune proven-gone lease files
   try {
     ensureDir(LOCKS_DIR);
     for (const name of readdirSync(LOCKS_DIR)) {
       if (!name.endsWith(".json")) continue;
-      const lease = readJson<LeaseRecord>(path.join(LOCKS_DIR, name));
-      if (!lease) continue;
+      const fp = path.join(LOCKS_DIR, name);
+      const lease = readJson<LeaseRecord>(fp);
+      if (!lease) {
+        try { unlinkSync(fp); removedStaleLocks++; } catch {}
+        continue;
+      }
       const live = inspectLeaseLivenessSync(lease);
       if (live === "alive" || live === "unknown") {
         protectedRuns.add(lease.runId);
+        if (lease.resourcePath?.startsWith("workspace:")) {
+          const wsId = lease.resourcePath.slice("workspace:".length);
+          protectedWorkspaces.add(wsId);
+          activeWorkspaces.add(wsId);
+        }
         activeRuns++;
+      } else {
+        try { unlinkSync(fp); removedStaleLocks++; } catch {}
       }
     }
   } catch {}
 
-  // Root 3: Resumable sessions with live workspaces protect their workspace & mcpHome
+  // Root 3: Resumable sessions with live (non-cleaned) workspaces within maxAgeMs
+  // (Previously unbounded in time, causing forgotten workspaces to pin disk forever!)
   const sessions = listSessionRecords();
   for (const s of sessions) {
-    if (s.workspaceId) {
-      const ws = readWorkspaceMeta(s.workspaceId);
-      if (ws && !ws.cleanedAt && existsSync(ws.srcDir)) {
-        protectedWorkspaces.add(s.workspaceId);
-        if (s.latestRunId) protectedRuns.add(s.latestRunId);
-        if (s.mcpHome) protectedMcpHomes.add(s.mcpHome);
-      }
+    if (!s.workspaceId) continue;
+    const ws = readWorkspaceMeta(s.workspaceId);
+    if (!ws || ws.cleanedAt || !existsSync(ws.srcDir)) continue;
+    let wsMtime = 0;
+    try { wsMtime = statSync(workspaceDir(s.workspaceId)).mtimeMs; } catch {}
+    const lastActiveMs = Math.max(Date.parse(s.updatedAt) || 0, Date.parse(ws.createdAt) || 0, wsMtime);
+    if (now - lastActiveMs <= maxAgeMs) {
+      protectedWorkspaces.add(s.workspaceId);
+      if (s.latestRunId) protectedRuns.add(s.latestRunId);
+      if (s.mcpHome) protectedMcpHomes.add(s.mcpHome);
     }
   }
 
-  // Sweep expired runs that are NOT rooted and NOT active/unknown
+  // Sweep 1: Runs (protect active/unknown & rooted runs; prune rebuildable shadow caches on sealed runs)
   let removedRuns = 0;
   try {
     for (const name of readdirSync(RUNS_DIR)) {
       const runDir = path.join(RUNS_DIR, name);
-      if (protectedRuns.has(name)) continue;
       let st;
-      try { st = statSync(runDir); } catch { continue; }
-      if (!st.isDirectory()) continue;
+      try { st = lstatSync(runDir); } catch { continue; }
+      if (!st.isDirectory() || !UUID_RE.test(name)) {
+        if (now - st.mtimeMs > maxAgeMs) {
+          reclaimedBytes += dirSizeBytes(runDir);
+          try { rmSync(runDir, { recursive: true, force: true }); } catch {}
+        }
+        continue;
+      }
 
       const hasReview = existsSync(path.join(runDir, "review.json"));
       const meta = readJson<RunMeta>(path.join(runDir, "run.json"));
       const started = readStartedRecord(runDir);
       if (!hasReview) {
-        // Never GC an unsealed run unless both worker & codex are proven gone AND older than maxAgeMs
         const wLive = probePidLivenessSync(started?.workerPid ?? meta?.workerPid, started?.bootId, (c) => commandMatchesWorker(c, name));
         const cLive = probePidLivenessSync(started?.codexPid ?? meta?.codexPid, started?.bootId, (c) => commandMatchesCodex(c, name));
         if (wLive !== "gone" || cLive !== "gone") {
           protectedRuns.add(name);
-          if (meta?.workspaceId) protectedWorkspaces.add(meta.workspaceId);
+          if (meta?.workspaceId) {
+            protectedWorkspaces.add(meta.workspaceId);
+            activeWorkspaces.add(meta.workspaceId);
+          }
+          if (meta?.worktreePath) protectedLegacyWts.add(path.resolve(meta.worktreePath));
+          if (meta?.mcpHome) protectedMcpHomes.add(meta.mcpHome);
           activeRuns++;
           continue;
         }
       }
 
-      // Protect any run whose mcp-home is still referenced by a live session
-      if (meta?.mcpHome && protectedMcpHomes.has(meta.mcpHome)) continue;
+      if (protectedRuns.has(name) || (meta?.mcpHome && protectedMcpHomes.has(meta.mcpHome))) {
+        if (meta?.workspaceId) protectedWorkspaces.add(meta.workspaceId);
+        if (meta?.worktreePath) protectedLegacyWts.add(path.resolve(meta.worktreePath));
+        if (hasReview && meta?.mcpHome && (!meta.workspaceId || !activeWorkspaces.has(meta.workspaceId))) {
+          const p = pruneShadowHomeCaches(meta.mcpHome);
+          prunedCacheDirs += p.prunedDirs;
+          reclaimedBytes += p.reclaimedBytes;
+        }
+        continue;
+      }
 
       if (now - st.mtimeMs > maxAgeMs) {
         if (meta?.idempotencyKey) {
           recycleIdempotencyToTombstone(meta.resumeSessionId ? "resume" : "exec", meta.idempotencyKey);
         }
+        reclaimedBytes += dirSizeBytes(runDir);
         try { rmSync(runDir, { recursive: true, force: true }); removedRuns++; } catch {}
-      } else if (meta?.workspaceId) {
-        // Retained recent run keeps its workspace evidence reachable
-        protectedWorkspaces.add(meta.workspaceId);
+      } else {
+        if (meta?.workspaceId) protectedWorkspaces.add(meta.workspaceId);
+        if (meta?.worktreePath) protectedLegacyWts.add(path.resolve(meta.worktreePath));
+        if (hasReview && meta?.mcpHome && (!meta.workspaceId || !activeWorkspaces.has(meta.workspaceId))) {
+          const p = pruneShadowHomeCaches(meta.mcpHome);
+          prunedCacheDirs += p.prunedDirs;
+          reclaimedBytes += p.reclaimedBytes;
+        }
       }
     }
   } catch {}
 
-  // Sweep expired cleaned/unreferenced workspaces
+  // Sweep 2: Workspaces (strip dead mcp-home on cleaned workspaces immediately; sweep expired & orphans)
   let removedWorkspaces = 0;
-  for (const ws of listWorkspaceMetas()) {
-    if (protectedWorkspaces.has(ws.workspaceId)) continue;
-    const dir = workspaceDir(ws.workspaceId);
-    try {
-      const st = statSync(dir);
-      if (ws.cleanedAt || now - st.mtimeMs > maxAgeMs) {
-        rmSync(dir, { recursive: true, force: true });
-        removedWorkspaces++;
+  try {
+    ensureDir(WORKSPACES_DIR);
+    for (const name of readdirSync(WORKSPACES_DIR)) {
+      const dir = path.join(WORKSPACES_DIR, name);
+      let st;
+      try { st = lstatSync(dir); } catch { continue; }
+      const ws = readWorkspaceMeta(name);
+
+      if (ws?.cleanedAt && !activeWorkspaces.has(name)) {
+        const freed = removeShadowMcpHome(name);
+        if (freed > 0) { reclaimedBytes += freed; prunedCacheDirs++; }
       }
-    } catch {}
-  }
+
+      if (protectedWorkspaces.has(name)) {
+        if (ws && !ws.cleanedAt && !activeWorkspaces.has(name)) {
+          const p = pruneShadowHomeCaches(path.join(dir, "mcp-home"));
+          prunedCacheDirs += p.prunedDirs;
+          reclaimedBytes += p.reclaimedBytes;
+        }
+        continue;
+      }
+
+      if (!ws) {
+        if (now - st.mtimeMs > maxAgeMs) {
+          reclaimedBytes += dirSizeBytes(dir);
+          try { rmSync(dir, { recursive: true, force: true }); removedWorkspaces++; } catch {}
+        }
+        continue;
+      }
+
+      if (ws.cleanedAt || now - st.mtimeMs > maxAgeMs) {
+        reclaimedBytes += dirSizeBytes(dir);
+        try { rmSync(dir, { recursive: true, force: true }); removedWorkspaces++; } catch {}
+      }
+    }
+  } catch {}
+
+  // Sweep 3: Legacy v2 linked worktrees (~/.codex-bridge/wt/)
+  let removedLegacyWorktrees = 0;
+  const parentsToPrune = new Set<string>();
+  try {
+    if (existsSync(WT_DIR)) {
+      for (const name of readdirSync(WT_DIR)) {
+        const wtPath = path.join(WT_DIR, name);
+        if (protectedLegacyWts.has(path.resolve(wtPath))) continue;
+        let st;
+        try { st = lstatSync(wtPath); } catch { continue; }
+        const gitdir = st.isDirectory() ? parseLegacyWtGitDir(wtPath) : null;
+        const parentGone = gitdir !== null && !existsSync(gitdir);
+        if (!parentGone && now - st.mtimeMs <= maxAgeMs) continue;
+
+        reclaimedBytes += dirSizeBytes(wtPath);
+        if (gitdir && !parentGone) {
+          const parentGitDir = path.resolve(gitdir, "../..");
+          if (existsSync(parentGitDir)) {
+            try {
+              spawnSync("git", ["--git-dir", parentGitDir, "worktree", "remove", "--force", wtPath], {
+                encoding: "utf8", timeout: 5000, stdio: ["ignore", "ignore", "ignore"],
+              });
+            } catch {}
+            parentsToPrune.add(parentGitDir);
+          }
+        }
+        try { rmSync(wtPath, { recursive: true, force: true }); removedLegacyWorktrees++; } catch {}
+      }
+      for (const parentGitDir of parentsToPrune) {
+        try {
+          spawnSync("git", ["--git-dir", parentGitDir, "worktree", "prune"], {
+            encoding: "utf8", timeout: 5000, stdio: ["ignore", "ignore", "ignore"],
+          });
+        } catch {}
+      }
+    }
+  } catch {}
+
+  // Build remaining-run / remaining-workspace sets for metadata pointer GC
+  const existingRuns = new Set<string>();
+  try {
+    for (const name of readdirSync(RUNS_DIR)) {
+      if (UUID_RE.test(name)) existingRuns.add(name);
+    }
+  } catch {}
+  const existingWorkspaces = new Set<string>();
+  try {
+    for (const name of readdirSync(WORKSPACES_DIR)) existingWorkspaces.add(name);
+  } catch {}
+
+  // Sweep 4: Stale session pointers whose runs & workspace are all gone and past maxAgeMs
+  let removedSessions = 0;
+  try {
+    ensureDir(SESSIONS_DIR);
+    for (const name of readdirSync(SESSIONS_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(SESSIONS_DIR, name);
+      const rec = readJson<SessionRecord & { runId?: string }>(fp);
+      let st;
+      try { st = statSync(fp); } catch { continue; }
+      const ids = rec ? [...new Set([...(rec.runIds ?? []), rec.latestRunId, rec.runId].filter(Boolean) as string[])] : [];
+      const anyRunAlive = ids.some((id) => existingRuns.has(id));
+      const wsAlive = Boolean(rec?.workspaceId && existingWorkspaces.has(rec.workspaceId));
+      const refMs = Math.max(Date.parse(rec?.updatedAt || "") || 0, st.mtimeMs);
+      if (!anyRunAlive && !wsAlive && now - refMs > maxAgeMs) {
+        reclaimedBytes += st.size;
+        try { unlinkSync(fp); removedSessions++; } catch {}
+      }
+    }
+  } catch {}
+
+  // Sweep 5: Stale project pointers pointing to deleted runs
+  let removedProjects = 0;
+  try {
+    ensureDir(PROJECTS_DIR);
+    for (const name of readdirSync(PROJECTS_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(PROJECTS_DIR, name);
+      const rec = readJson<{ runId?: string }>(fp);
+      if (!rec?.runId || !existingRuns.has(rec.runId)) {
+        try { reclaimedBytes += statSync(fp).size; unlinkSync(fp); removedProjects++; } catch {}
+      }
+    }
+  } catch {}
+
+  // Sweep 6: Completed/aborted apply intents older than maxAgeMs (NEVER touch PREPARED or CONFLICT_DURING_RECOVERY)
+  let removedApplies = 0;
+  const existingApplies = new Set<string>();
+  try {
+    ensureDir(APPLIES_DIR);
+    for (const name of readdirSync(APPLIES_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(APPLIES_DIR, name);
+      const rec = readJson<ApplyIntent>(fp);
+      let st;
+      try { st = statSync(fp); } catch { continue; }
+      if (rec && (rec.status === "PREPARED" || rec.status === "CONFLICT_DURING_RECOVERY")) {
+        existingApplies.add(rec.operationId);
+        continue;
+      }
+      const refMs = Math.max(Date.parse(rec?.updatedAt || rec?.createdAt || "") || 0, st.mtimeMs);
+      if (!rec || now - refMs > maxAgeMs) {
+        reclaimedBytes += st.size;
+        try { unlinkSync(fp); removedApplies++; } catch {}
+      } else {
+        existingApplies.add(rec.operationId);
+      }
+    }
+  } catch {}
+
+  // Sweep 7: Orphan idempotency records & expired tombstones
+  let removedIdempotency = 0;
+  try {
+    ensureDir(IDEMPOTENCY_DIR);
+    for (const name of readdirSync(IDEMPOTENCY_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(IDEMPOTENCY_DIR, name);
+      const rec = readJson<IdempotencyRecord>(fp);
+      let st;
+      try { st = statSync(fp); } catch { continue; }
+      const refMs = Math.max(Date.parse(rec?.createdAt || "") || 0, st.mtimeMs);
+      if (now - refMs <= maxAgeMs) continue;
+      const targetAlive = rec?.namespace === "apply"
+        ? Boolean(rec.operationId && existingApplies.has(rec.operationId))
+        : Boolean(rec?.runId && existingRuns.has(rec.runId));
+      if (!targetAlive) {
+        if (rec) recycleIdempotencyToTombstone(rec.namespace, rec.key);
+        else { try { unlinkSync(fp); } catch {} }
+        reclaimedBytes += st.size;
+        removedIdempotency++;
+      }
+    }
+  } catch {}
+
+  let removedTombstones = 0;
+  try {
+    ensureDir(TOMBSTONES_DIR);
+    for (const name of readdirSync(TOMBSTONES_DIR)) {
+      if (!name.endsWith(".json")) continue;
+      const fp = path.join(TOMBSTONES_DIR, name);
+      const rec = readJson<TombstoneRecord>(fp);
+      let st;
+      try { st = statSync(fp); } catch { continue; }
+      const refMs = Math.max(Date.parse(rec?.recycledAt || "") || 0, st.mtimeMs);
+      if (now - refMs > tombstoneMaxAgeMs) {
+        reclaimedBytes += st.size;
+        try { unlinkSync(fp); removedTombstones++; } catch {}
+      }
+    }
+  } catch {}
 
   return {
     removedRuns,
     removedWorkspaces,
+    removedLegacyWorktrees,
+    removedSessions,
+    removedProjects,
+    removedApplies,
+    removedTombstones,
+    removedIdempotency,
+    removedStaleLocks,
+    prunedCacheDirs,
+    reclaimedBytes,
     preservedRoots: {
       activeRuns,
       workspaces: protectedWorkspaces.size,

@@ -21,6 +21,7 @@ import {
   claimIdempotency, releaseUnstartedIdempotency, requestDigest,
   acquireLease, checkLeaseConflictSync, readStartedRecord, readRunSessionRecord,
   readWorkspaceMeta, updateWorkspaceMeta, listWorkspaceMetas, workspaceDir,
+  removeShadowMcpHome,
   readSessionRecord, findPendingAppliesForTarget, listApplyIntents, resourceKey,
   probePidLivenessAsync, commandMatchesWorker, commandMatchesCodex,
 } from "./state.js";
@@ -37,6 +38,7 @@ import {
   updateProjectPointer, getRunDir, runDirExists, listRuns, cleanOldRuns,
   requestCancel, reconcileRunAsync, reconcileRunSync, assertRunId,
   updateProgress as updateProgressFile, getLatestRunForSession, durableStateStats,
+  type WaitProgressUpdate,
 } from "./progress.js";
 import { GrantRejection, normalizeGrants, resolveMcpHome, ensureDarwinNoBrowserRules, probeCodexCapabilities } from "./grants.js";
 
@@ -51,12 +53,52 @@ const PKG_VERSION: string = (() => {
 })();
 
 const DEFAULT_WAIT_BUDGET = 60;
-const MAX_WAIT_BUDGET = 240;
-const MAX_CLIENT_WAIT_SECONDS = (() => {
-  const raw = Number(process.env.CODEX_BRIDGE_MAX_WAIT_SECONDS);
-  if (Number.isFinite(raw) && raw >= 10 && raw <= 600) return Math.floor(raw);
-  return MAX_WAIT_BUDGET;
+const MAX_SCHEMA_WAIT_SECONDS = 3600;
+const EXPLICIT_MAX_WAIT_SECONDS: number | null = (() => {
+  const raw = process.env.CODEX_BRIDGE_MAX_WAIT_SECONDS;
+  if (raw === undefined || raw === "") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "0" || trimmed === "unlimited" || trimmed === "none") return null;
+  const n = Number(trimmed);
+  if (Number.isFinite(n) && n >= 10 && n <= MAX_SCHEMA_WAIT_SECONDS) return Math.floor(n);
+  return null;
 })();
+const MAX_CLIENT_WAIT_SECONDS = EXPLICIT_MAX_WAIT_SECONDS ?? MAX_SCHEMA_WAIT_SECONDS;
+
+const PROGRESS_INTERVAL_MS = (() => {
+  const raw = Number(process.env.CODEX_BRIDGE_PROGRESS_INTERVAL_MS);
+  if (Number.isFinite(raw) && raw >= 500 && raw <= 60_000) return Math.floor(raw);
+  return 15_000;
+})();
+
+interface ToolExtraLike {
+  signal?: AbortSignal;
+  _meta?: { progressToken?: string | number };
+  sendNotification?: (notification: { method: "notifications/progress"; params: { progressToken: string | number; progress: number; total?: number; message?: string } }) => Promise<void>;
+}
+
+function makeWaitContext(extra?: ToolExtraLike): {
+  signal?: AbortSignal;
+  onProgress?: (update: WaitProgressUpdate) => void;
+  progressIntervalMs: number;
+} {
+  const progressToken = extra?._meta?.progressToken;
+  const sendNotification = extra?.sendNotification;
+  const onProgress = progressToken !== undefined && typeof sendNotification === "function"
+    ? (update: WaitProgressUpdate) => {
+        void sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress: update.elapsedSec,
+            total: update.totalSec,
+            message: update.message,
+          },
+        }).catch(() => {});
+      }
+    : undefined;
+  return { signal: extra?.signal, onProgress, progressIntervalMs: PROGRESS_INTERVAL_MS };
+}
 
 const CONFIGURED_DEFAULT_IDLE_TIMEOUT: number | null = (() => {
   const raw = process.env.CODEX_BRIDGE_DEFAULT_IDLE_TIMEOUT;
@@ -118,17 +160,18 @@ function isBridgeHomeWritable(): boolean {
   }
 }
 
-function countActiveWorkspaces(): number {
-  let count = 0;
+function countWorkspacesBreakdown(): { activeWorkspaces: number; legacyWorktrees: number } {
+  let activeWorkspaces = 0;
   for (const ws of listWorkspaceMetas()) {
-    if (!ws.cleanedAt && existsSync(ws.srcDir)) count++;
+    if (!ws.cleanedAt && existsSync(ws.srcDir)) activeWorkspaces++;
   }
+  let legacyWorktrees = 0;
   try {
     if (existsSync(WT_DIR)) {
-      count += readdirSync(WT_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).length;
+      legacyWorktrees = readdirSync(WT_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).length;
     }
   } catch {}
-  return count;
+  return { activeWorkspaces, legacyWorktrees };
 }
 
 // ── Network Probe ────────────────────────────────────────────────
@@ -469,7 +512,7 @@ function statusView(runId: string, progress: ProgressState | null, review: Revie
           : stale
             ? "ask_user_whether_to_continue_or_stop"
             : "continue_polling",
-    next_poll_after_seconds: review ? undefined : Math.min(stale ? 120 : 60, MAX_CLIENT_WAIT_SECONDS),
+    next_poll_after_seconds: review ? undefined : Math.min(stale ? 120 : 300, MAX_CLIENT_WAIT_SECONDS),
   };
 }
 
@@ -622,15 +665,15 @@ function renderRunView(
 
 // ── MCP Server ───────────────────────────────────────────────────
 const SERVER_INSTRUCTIONS = [
-  "codex-bridge v3.1 is a run-scoped MCP execution & evidence kernel for OpenAI Codex CLI.",
+  "codex-bridge v3.2 is a run-scoped MCP execution & evidence kernel for OpenAI Codex CLI.",
   "",
   "Recommended workflow:",
   "1. Write tasks: prefer isolation='worktree' (backed by an isolated snapshot repository + out-of-band evidence.git with immutable origin_tree). Pass base='working_tree' if you explicitly want uncommitted parent edits snapshotted as origin; default base='HEAD'. Harvest finished changes cleanly with codex_sessions(action='apply', run_id=..., dry_run=true|false, cleanup=true) — uses private-store 3-way merge-tree and single-file atomic, multi-file crash-recoverable materialization without touching parent git index/HEAD.",
-  "2. Long or multi-file tasks: runs have NO default wall-clock or idle auto-kill (default raises a 1-shot attention after 900s observed silence; pass explicit timeout or idle_timeout for unattended hard budgets). Use execution_mode='async' and wait with codex_sessions(action='get', run_id=..., view='summary', wait_seconds=240) — or pass run_ids=[...] + cursor={...} for native wait-any orchestration across parallel workers.",
+  "2. Long or multi-file tasks: runs have NO default wall-clock or idle auto-kill (default raises a 1-shot attention after 900s observed silence; pass explicit timeout or idle_timeout for unattended hard budgets). Use execution_mode='async' and wait with codex_sessions(action='get', run_id=..., view='summary', wait_seconds=300) (up to 3600s, backed by native MCP notifications/progress keepalive and AbortSignal cancellation) — or pass run_ids=[...] + cursor={...} for native wait-any orchestration across parallel workers.",
   "3. Idempotency & crash recovery: pass idempotency_key on codex_exec/codex_resume/apply for at-most-once admission across retries. If a worker dies unexpectedly, reconcile salvages direct-FD JSONL logs, session ID, and disk tree automatically once the writer exits (or reports liveness='unknown' while preserving the workspace).",
-  "4. Follow-ups on the same task: use codex_resume with session_id (reuses workspace, evidence.git, effort, budgets, and shadow CODEX_HOME). Start an unrelated task with codex_exec.",
+  "4. Follow-ups on the same task: use codex_resume with session_id (reuses workspace, evidence.git, effort, budgets, and lean shadow CODEX_HOME). Start an unrelated task with codex_exec. Use codex_sessions(action='gc') to reclaim expired state on demand.",
   "5. Always provide self-contained task specs (Codex has no prior chat context); include acceptance, non_goals, and optional model-free prepare={command,args} for dependency setup.",
-  "6. macOS browser/screenshot tasks: sandboxed macOS workers do NOT provide GUI browser execution (blocked at contract, rules, and optional XNU Seatbelt kernel level). If a worker reports HOST_VISUAL_QA_REQUIRED or raises sandbox_gui_crash, run visual QA on the host instead of retrying inside the sandbox.",
+  "6. macOS browser/screenshot tasks: sandboxed macOS workers do NOT provide GUI browser execution (blocked at contract, rules, shadow features, and optional XNU Seatbelt kernel level). If a worker reports HOST_VISUAL_QA_REQUIRED or raises sandbox_gui_crash, run visual QA on the host instead of retrying inside the sandbox.",
 ].join("\n");
 
 const server = new McpServer(
@@ -661,7 +704,7 @@ server.tool("codex_exec", "Start a Codex run with isolated snapshot repository +
   allow_large_untracked_snapshot: z.boolean().optional().default(false).describe("Bypass the 256MB untracked-file safety check."),
   danger_ack: z.boolean().optional().default(false).describe("Required true when sandbox='danger-full-access'."),
   execution_mode: EM.optional().default("auto").describe("auto (wait up to wait_budget_seconds then return async handle), sync, or async (return run_id immediately)."),
-  wait_budget_seconds: z.number().int().min(0).max(MAX_WAIT_BUDGET).optional().default(DEFAULT_WAIT_BUDGET).describe("Seconds to wait in auto mode before returning an async handle (clamped by CODEX_BRIDGE_MAX_WAIT_SECONDS)."),
+  wait_budget_seconds: z.number().int().min(0).max(MAX_SCHEMA_WAIT_SECONDS).optional().default(DEFAULT_WAIT_BUDGET).describe("Seconds to wait in auto mode before returning an async handle (emits MCP notifications/progress keepalives; optionally capped by CODEX_BRIDGE_MAX_WAIT_SECONDS)."),
   project_brief: z.boolean().optional().default(true).describe("Prepend compact auto-detected project context (package manager, tech stack, main dirs)."),
   isolation: z.enum(["inplace", "worktree"]).optional().default("inplace").describe("inplace edits cwd directly (serialized by lease); worktree creates an isolated standalone snapshot repository + out-of-band evidence.git."),
   base: z.string().optional().describe("Snapshot base when isolation='worktree': git ref (default 'HEAD') or 'working_tree' to freeze current uncommitted parent edits as immutable origin_tree."),
@@ -672,7 +715,7 @@ server.tool("codex_exec", "Start a Codex run with isolated snapshot repository +
   output_schema: z.string().optional().describe("Optional JSON Schema string enforced via Codex --output-schema."),
   grants_mcp: z.array(z.string()).optional().describe("Whitelist of MCP server names from ~/.codex/config.toml to expose inside the worker's shadow CODEX_HOME (default empty = zero MCP surface)."),
   return_view: RV.optional().default("full").describe("Response shape if the run completes within wait_budget_seconds: full (default) or summary (compact diff stats + tail)."),
-}, async (args) => {
+}, async (args, extra) => {
   const {
     task, model, sandbox, session_name, max_diff_chars, allow_non_git,
     allow_large_untracked_snapshot, danger_ack, execution_mode, wait_budget_seconds,
@@ -838,8 +881,8 @@ server.tool("codex_exec", "Start a Codex run with isolated snapshot repository +
     return toolJson(buildRunHandle(runId, meta, progress));
   }
 
-  const waitMs = clampWaitSeconds(execution_mode === "sync" ? MAX_WAIT_BUDGET : wait_budget_seconds) * 1000;
-  const packet = await pollForCompletion(runDir, waitMs);
+  const waitMs = clampWaitSeconds(execution_mode === "sync" ? MAX_SCHEMA_WAIT_SECONDS : wait_budget_seconds) * 1000;
+  const packet = await pollForCompletion(runDir, waitMs, 250, makeWaitContext(extra));
 
   if (packet) {
     const p = packet as ReviewPacketLike;
@@ -879,12 +922,12 @@ server.tool("codex_resume", "Resume an existing Codex session for follow-up fixe
   allow_large_untracked_snapshot: z.boolean().optional().default(false).describe("Bypass the 256MB untracked-file safety check."),
   danger_ack: z.boolean().optional().default(false).describe("Required true when resuming a danger-full-access session."),
   execution_mode: EM.optional().default("auto").describe("auto, sync, or async."),
-  wait_budget_seconds: z.number().int().min(0).max(MAX_WAIT_BUDGET).optional().default(DEFAULT_WAIT_BUDGET).describe("Seconds to wait in auto mode before returning an async handle."),
+  wait_budget_seconds: z.number().int().min(0).max(MAX_SCHEMA_WAIT_SECONDS).optional().default(DEFAULT_WAIT_BUDGET).describe("Seconds to wait in auto mode before returning an async handle (emits MCP notifications/progress keepalives)."),
   project_brief: z.boolean().optional().default(true).describe("Prepend compact auto-detected project context."),
   acceptance: z.string().optional().describe("Optional acceptance criteria appended to the follow-up prompt."),
   non_goals: z.string().optional().describe("Optional out-of-scope constraints appended to the follow-up prompt."),
   return_view: RV.optional().default("full").describe("Response shape if the resumed run completes within wait_budget_seconds: full (default) or summary."),
-}, async (args) => {
+}, async (args, extra) => {
   const {
     session_id, task, cwd: cwdArg, max_diff_chars, allow_non_git,
     allow_large_untracked_snapshot, danger_ack, execution_mode, wait_budget_seconds,
@@ -1070,8 +1113,8 @@ server.tool("codex_resume", "Resume an existing Codex session for follow-up fixe
     return toolJson(buildRunHandle(runId, meta, progress));
   }
 
-  const waitMs = clampWaitSeconds(execution_mode === "sync" ? MAX_WAIT_BUDGET : wait_budget_seconds) * 1000;
-  const packet = await pollForCompletion(runDir, waitMs);
+  const waitMs = clampWaitSeconds(execution_mode === "sync" ? MAX_SCHEMA_WAIT_SECONDS : wait_budget_seconds) * 1000;
+  const packet = await pollForCompletion(runDir, waitMs, 250, makeWaitContext(extra));
 
   if (packet) {
     const p = packet as ReviewPacketLike;
@@ -1100,15 +1143,15 @@ server.tool("codex_resume", "Resume an existing Codex session for follow-up fixe
 const RunIdStr = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const VIEW = z.enum(["status", "summary", "review", "diff", "output"]);
 
-server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-any), stop, apply (private-store 3-way merge + recoverable file materialization), clean up workspaces, or run doctor diagnostics.", {
-  action: z.enum(["list", "get", "stop", "doctor", "cleanup", "apply"]).describe("list recent runs, get run(s) status/summary/diff/output/review, stop an active run, doctor diagnostics, apply isolated workspace changes via private 3-way merge, or cleanup workspace."),
+server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-any with MCP progress keepalive), stop, apply (private-store 3-way merge + recoverable file materialization), clean up workspaces, run rooted GC, or run doctor diagnostics.", {
+  action: z.enum(["list", "get", "stop", "doctor", "cleanup", "apply", "gc"]).describe("list recent runs, get run(s) status/summary/diff/output/review, stop an active run, doctor diagnostics, apply isolated workspace changes via private 3-way merge, cleanup a workspace, or gc expired state."),
   session_id: z.string().optional().describe("Codex session_id (alternative to run_id for get/stop)."),
   run_id: RunIdStr.optional().describe("UUID of a codex-bridge run (required for cleanup/apply; preferred for single-run get/stop)."),
   run_ids: z.array(RunIdStr).min(1).max(32).optional().describe("For action='get': wait-any across multiple run IDs in one shared event-driven call (returns all ready runs without failing batch on a single missing ID)."),
   cursor: z.record(z.string(), z.number().int().min(0)).optional().describe("For action='get' with run_ids: per-run last-seen revision so already-acknowledged terminal states or attention signals do not wake repeatedly."),
   view: VIEW.optional().default("status").describe("For action='get': status (lightweight), summary (compact files/warnings/tail), diff, output, or review."),
   max_chars: z.number().int().min(1000).max(200000).optional().default(20000).describe("Character cap for diff/output/review views."),
-  wait_seconds: z.number().int().min(0).max(600).optional().default(0).describe("Event-driven long-poll duration in seconds for action='get' (shared directory watcher multiplexer; clamped by CODEX_BRIDGE_MAX_WAIT_SECONDS)."),
+  wait_seconds: z.number().int().min(0).max(MAX_SCHEMA_WAIT_SECONDS).optional().default(0).describe("Event-driven long-poll duration in seconds for action='get' (up to 3600s; emits MCP notifications/progress keepalives and honors client cancellation; optionally capped by CODEX_BRIDGE_MAX_WAIT_SECONDS)."),
   wait_for: z.enum(["terminal", "progress"]).optional().default("terminal").describe("For wait_seconds > 0: 'terminal' (default) waits for completion/failure/unknown/1-shot attention/deadline; 'progress' wakes on each new progress event."),
   verbose: z.boolean().optional().default(false).describe("Include git_root, sandbox, model, and progress message in action='list'."),
   since_seq: z.number().int().min(0).optional().describe("Return incremental progress_events with seq > since_seq."),
@@ -1117,11 +1160,13 @@ server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-
   allow_partial: z.boolean().optional().default(false).describe("For action='apply': allow applying partial changes from a non-completed run after manual inspection."),
   scope: z.enum(["auto", "worktree", "run"]).optional().default("auto").describe("For action='apply': 'auto' (default) merges from session watermark (or immutable origin_tree); 'worktree' forces full origin_tree→after_tree; 'run' forces this turn's before_tree→after_tree."),
   idempotency_key: z.string().min(1).max(200).optional().describe("Optional idempotency key for action='apply'."),
-}, async (args) => {
+  max_age_hours: z.number().min(0).max(8760).optional().describe("For action='gc': retention window in hours for inactive runs/workspaces/legacy worktrees/pointers (default 168 = 7 days; 0 reclaims all inactive non-pending state)."),
+}, async (args, extra) => {
   const {
     action, session_id: sid, run_id: rid, run_ids: rids, cursor, view, max_chars,
-    wait_seconds, wait_for, verbose, since_seq, dry_run, cleanup, allow_partial, scope, idempotency_key,
+    wait_seconds, wait_for, verbose, since_seq, dry_run, cleanup, allow_partial, scope, idempotency_key, max_age_hours,
   } = args;
+  const waitCtx = makeWaitContext(extra);
 
   if (action === "doctor") {
     const stats = durableStateStats();
@@ -1133,7 +1178,8 @@ server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-
     const gitVersion = cmdOk("git", ["--version"], { env: gitEnv, timeout: 10_000 });
     const cliProbe = probeCodexCapabilities();
     const pendingApplies = listApplyIntents().filter((a) => a.status === "PREPARED" || a.status === "CONFLICT_DURING_RECOVERY");
-    const activeWorkspaces = countActiveWorkspaces();
+    const wsCounts = countWorkspacesBreakdown();
+    const toMb = (b: number) => Math.round(b / 1024 / 1024 * 10) / 10;
     return toolJson({
       bridge_version: PKG_VERSION,
       codex_binary: CODEX_BINARY,
@@ -1146,16 +1192,50 @@ server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-
       node: process.version, platform: process.platform, arch: process.arch,
       bridge_home: BASE_DIR,
       bridge_home_writable: isBridgeHomeWritable(),
-      active_workspaces: activeWorkspaces,
-      active_worktrees: activeWorkspaces, // backwards-compat alias
+      active_workspaces: wsCounts.activeWorkspaces,
+      legacy_worktrees: wsCounts.legacyWorktrees,
+      active_worktrees: wsCounts.activeWorkspaces + wsCounts.legacyWorktrees, // backwards-compat alias
       pending_applies: pendingApplies.length,
       max_wait_seconds: MAX_CLIENT_WAIT_SECONDS,
+      max_wait_source: EXPLICIT_MAX_WAIT_SECONDS !== null ? "env" : "default",
+      wait_keepalive: "mcp_progress_notifications",
       default_idle_timeout_seconds: CONFIGURED_DEFAULT_IDLE_TIMEOUT,
       default_idle_attention_seconds: CONFIGURED_DEFAULT_IDLE_ATTENTION,
       default_wall_timeout_seconds: null,
       env: { has_HOME: Boolean(process.env.HOME), has_CODEX_HOME: Boolean(process.env.CODEX_HOME), has_CODEX_BRIDGE_HOME: Boolean(process.env.CODEX_BRIDGE_HOME), has_OPENAI_API_KEY: Boolean(process.env.OPENAI_API_KEY), has_proxy: Boolean(process.env.HTTPS_PROXY || process.env.HTTP_PROXY) },
       network: { ...connectivity, probe: "direct_tcp", host: "api.openai.com", port: 443, note: "Direct TCP probe. Proxy/VPN/PAC environments may differ from actual Codex connectivity." },
-      durable_state: { run_count: stats.runCount, session_pointers: stats.sessionPointerCount, disk_bytes: stats.totalBytes, disk_mb: Math.round(stats.totalBytes / 1024 / 1024 * 10) / 10, oldest_run: stats.oldestRun, cleanup_policy: "session-rooted GC (7 days for unreferenced runs)" },
+      durable_state: {
+        run_count: stats.runCount,
+        session_pointers: stats.sessionPointerCount,
+        project_pointers: stats.projectPointerCount,
+        disk_bytes: stats.totalBytes,
+        disk_mb: toMb(stats.totalBytes),
+        breakdown_mb: {
+          runs: toMb(stats.runsBytes),
+          workspaces: toMb(stats.workspacesBytes),
+          legacy_wt: toMb(stats.legacyWtBytes),
+          meta: toMb(stats.metaBytes),
+        },
+        oldest_run: stats.oldestRun,
+        oldest_run_at: stats.oldestRunAt,
+        cleanup_policy: "session-rooted GC (7 days for inactive runs/workspaces/legacy wt/pointers; unconditional protection for active writers & pending applies)",
+      },
+    });
+  }
+
+  if (action === "gc") {
+    const maxAgeMs = max_age_hours !== undefined ? Math.round(max_age_hours * 3600 * 1000) : 7 * 24 * 60 * 60 * 1000;
+    const summary = cleanOldRuns(maxAgeMs);
+    const wsCounts = countWorkspacesBreakdown();
+    const stats = durableStateStats();
+    const toMb = (b: number) => Math.round(b / 1024 / 1024 * 10) / 10;
+    return toolJson({
+      ...summary,
+      reclaimed_mb: toMb(summary.reclaimedBytes),
+      remaining_disk_mb: toMb(stats.totalBytes),
+      active_workspaces: wsCounts.activeWorkspaces,
+      legacy_worktrees: wsCounts.legacyWorktrees,
+      max_age_hours: max_age_hours ?? 168,
     });
   }
 
@@ -1197,12 +1277,12 @@ server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-
   // ── GET (single-run OR multi-run wait-any) ────────────────────
   if (action === "get") {
     if (rids && rids.length > 0) {
-      return getMultipleRuns(rids, view, max_chars, wait_seconds, wait_for, cursor, since_seq);
+      return getMultipleRuns(rids, view, max_chars, wait_seconds, wait_for, cursor, since_seq, waitCtx);
     }
-    if (rid) return getByRunId(rid, view, max_chars, wait_seconds, since_seq, wait_for);
+    if (rid) return getByRunId(rid, view, max_chars, wait_seconds, since_seq, wait_for, waitCtx);
     if (sid) {
       const runId = findRunIdBySessionId(sid);
-      if (runId) return getByRunId(runId, view, max_chars, wait_seconds, since_seq, wait_for);
+      if (runId) return getByRunId(runId, view, max_chars, wait_seconds, since_seq, wait_for, waitCtx);
       return toolError("Session not found. Pass cwd to codex_resume.", { session_id: sid });
     }
     return toolError("session_id, run_id, or run_ids required for get");
@@ -1256,6 +1336,7 @@ async function getByRunId(
   waitSeconds: number = 0,
   sinceSeq?: number,
   waitFor: "terminal" | "progress" = "terminal",
+  waitCtx?: ReturnType<typeof makeWaitContext>,
 ) {
   if (!runDirExists(rid)) return toolError("Run not found.", { run_id: rid });
   const runDir = getRunDir(rid);
@@ -1267,6 +1348,9 @@ async function getByRunId(
       timeoutMs: effectiveWait * 1000,
       waitFor,
       cursor: sinceSeq !== undefined ? { [rid]: sinceSeq } : undefined,
+      signal: waitCtx?.signal,
+      onProgress: waitCtx?.onProgress,
+      progressIntervalMs: waitCtx?.progressIntervalMs,
     });
   }
 
@@ -1282,6 +1366,7 @@ async function getMultipleRuns(
   waitFor: "terminal" | "progress",
   cursor?: Record<string, number>,
   sinceSeq?: number,
+  waitCtx?: ReturnType<typeof makeWaitContext>,
 ) {
   const uniqueIds = [...new Set(rids)];
   const effectiveWait = clampWaitSeconds(waitSeconds);
@@ -1290,6 +1375,9 @@ async function getMultipleRuns(
     timeoutMs: effectiveWait * 1000,
     waitFor,
     cursor,
+    signal: waitCtx?.signal,
+    onProgress: waitCtx?.onProgress,
+    progressIntervalMs: waitCtx?.progressIntervalMs,
   });
 
   const runs: Record<string, unknown> = {};
@@ -1325,6 +1413,8 @@ function removeWorkspaceSrc(meta: RunMeta): { cleaned: boolean; worktree: string
   if (meta.workspaceId) {
     const ws = readWorkspaceMeta(meta.workspaceId);
     const src = ws?.srcDir ?? meta.worktreePath ?? "";
+    // Cleaned workspaces are permanently non-resumable; reclaim shadow mcp-home immediately.
+    removeShadowMcpHome(meta.workspaceId);
     if (!src || !existsSync(src)) {
       if (ws && !ws.cleanedAt) updateWorkspaceMeta(meta.workspaceId, { cleanedAt: new Date().toISOString() });
       return { cleaned: true, worktree: src, note: "Workspace already gone." };

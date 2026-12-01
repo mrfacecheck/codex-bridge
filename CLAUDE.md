@@ -1,6 +1,6 @@
 # codex-bridge Maintainer & Agent Guide
 
-`codex-bridge` v3.1 is a run-scoped MCP execution and evidence kernel bridging MCP coding agents (Antigravity, Claude Code, Cursor) and OpenAI Codex CLI.
+`codex-bridge` v3.2 is a run-scoped MCP execution and evidence kernel bridging MCP coding agents (Antigravity, Claude Code, Cursor) and OpenAI Codex CLI.
 
 ## Core Invariants (Never Regress)
 

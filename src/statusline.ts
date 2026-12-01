@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from "f
 import { homedir } from "os";
 import path from "path";
 import { isGitRepo, getGitRoot } from "./evidence.js";
-import { getLatestRunForProject, readProgress, readRunMeta, readReviewPacket, markWorkerDeadIfNeeded } from "./progress.js";
+import { getLatestRunForProject, readProgress, readRunMeta, readReviewPacket, reconcileRunSync } from "./progress.js";
 
 function getCwd(): string {
   let input = "";
@@ -38,7 +38,8 @@ function statusLine() {
   if (!latest) { process.stdout.write("Codex idle\n"); return; }
 
   const { runId, runDir } = latest;
-  markWorkerDeadIfNeeded(runDir);
+  // Zero-spawn hot path: honors fresh worker heartbeats without forking `ps` every 2s.
+  reconcileRunSync(runDir);
   const progress = readProgress(runDir);
   if (!progress) { process.stdout.write("Codex idle\n"); return; }
 

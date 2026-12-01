@@ -1,15 +1,38 @@
 # Changelog
 
-## Unreleased
+## v3.2.0
+
+Protocol-native MCP wait keepalive & cancellation, 80× leaner shadow `CODEX_HOME`, complete time-bounded session-rooted GC, honest `doctor` disk telemetry, macOS arm64 prebuilt release pipeline, and automated multi-OS CI.
 
 ### Added
+- **Protocol-Native MCP Wait (`notifications/progress` + `AbortSignal`)**:
+  - `waitForRuns()` and `pollForCompletion()` now emit native MCP `notifications/progress` keepalives (on live progress updates and every 15s during silent reasoning) when `_meta.progressToken` is provided, preventing silent-request client timeouts while streaming live status.
+  - Wired MCP `extra.signal` (`AbortSignal`) straight into `waitForRuns()` so cancelled/disconnected client waits release `fs.watch` and timer handles immediately with zero leaks.
+  - Raised default wait ceiling to `3600s` (`CODEX_BRIDGE_MAX_WAIT_SECONDS` remains supported as an optional cap for legacy clients without progress timeout reset; `0` / `unlimited` disables clamping).
+- **On-Demand Rooted GC (`codex_sessions action="gc"`)**:
+  - Exposes `action="gc"` (optional `max_age_hours`, default `168`) returning detailed `GcSummary` counts and reclaimed MB.
+- **Automated Multi-OS CI (`.github/workflows/ci.yml`)**:
+  - Runs `tsc --noEmit`, `pnpm build`, and the full deterministic offline test suite on `ubuntu-latest` and `macos-15` for every PR and push to `main`.
 - **macOS arm64 Prebuilt Kernel-Patched Codex Release Pipeline & Fast Installer**:
   - Added GitHub Actions workflow [`.github/workflows/build-patched-codex.yml`](./.github/workflows/build-patched-codex.yml) (`workflow_dispatch` + `codex-v*` tags on `macos-15`) that runs `scripts/build-patched-codex.sh`, verifies the live XNU Seatbelt `deny process-exec` probe, packages `codex` + `codex-exec-server` + `BUILD_INFO.json` + `SHA256SUMS.txt`, self-tests `scripts/install-patched-codex.sh` against the tarball, and publishes to GitHub Releases.
   - Added fail-closed installer [`scripts/install-patched-codex.sh`](./scripts/install-patched-codex.sh) verifying SHA-256, rejecting symlinked archive entries, running a live XNU Seatbelt `deny process-exec` probe on the staged binary before atomic installation into `~/.codex-bridge/bin/`.
   - Added offline regression tests in [`test/patched-codex-scripts.test.mjs`](./test/patched-codex-scripts.test.mjs).
 
 ### Fixed
-- **`scripts/build-patched-codex.sh` sibling binary build & hardening**: Fixed `cargo build --release` invocation to explicitly pass both `--bin codex --bin codex-exec-server` in one unified build pass, resolved patch filenames dynamically from the requested tag, respected `CODEX_BRIDGE_HOME` / `INSTALL_DIR` / `BUILD_ROOT` overrides, added `strip -x` + ad-hoc `codesign`, and gated completion on a live XNU Seatbelt `deny process-exec` verification probe.
+- **80× Shadow `CODEX_HOME` Disk & Startup Reduction (`159 MB → ~2 MB`, `-2.0s` startup)**:
+  - `resolveMcpHome()` now writes a `[features]` hardening block into every shadow `mcp-home/config.toml` disabling non-worker features (`plugins`, `remote_plugin`, `plugin_discovery_prefetch`, `plugin_sharing`, `apps`, `browser_use*`, `in_app_browser`, `computer_use`, `in_app_updates`, `daemon_auto_start`) so Codex CLI no longer prefetches ~146 MB of remote plugin catalogs/caches into every ephemeral run home.
+  - Added `pruneShadowHomeCaches()` in `worker.ts` (post-seal) and `runRootedGc()` (for sealed, inactive runs) to strip strictly rebuildable `cache/`, `plugins/`, `tmp/`, and `shell_snapshots/` subdirs while preserving `config.toml`, `auth.json`, `rules/`, `sessions/`, and SQLite state for `codex_resume`.
+  - `removeWorkspaceSrc()` (`cleanup`) now immediately removes `workspace/mcp-home` since cleaned workspaces are permanently non-resumable.
+- **Complete, Time-Bounded Session-Rooted GC (Zero Unbounded State Growth)**:
+  - Fixed Root 3 infinite retention bug where abandoned uncleaned workspaces remained pinned forever; resumable workspaces are now bounded by `maxAgeMs` while active/unknown writers and `PREPARED`/`CONFLICT_DURING_RECOVERY` applies remain unconditionally protected.
+  - `runRootedGc()` now sweeps legacy v2 `wt/` worktrees (reclaiming orphaned temp-repo worktrees immediately and expired worktrees with `git worktree remove/prune`), stray non-UUID files in `runs/`, orphan `workspaces/` missing `workspace.json`, stale `locks/`, dead `sessions/`, dead `projects/`, old `COMMITTED`/`ABORTED` `applies/`, orphan `idempotency/` records, and expired `tombstones/`.
+  - `cleanOldRuns()` now updates `lastCleanupAt` on startup so the first `codex_exec` no longer executes a redundant synchronous GC pass.
+- **Honest `doctor` Telemetry & Lower Idle Syscalls**:
+  - `durableStateStats()` now computes symlink-safe recursive disk sizes across `runs/`, `workspaces/`, `wt/`, and metadata dirs (`breakdown_mb`), reports `active_workspaces` separately from `legacy_worktrees`, and computes true chronological `oldest_run` / `oldest_run_at`.
+  - `statusline.ts` now uses zero-spawn `reconcileRunSync()` instead of `forceProbe: true` (eliminating `ps` forks every 2s).
+  - `worker.ts` and `progress.ts` relax safety-net fallback timers to `1s` / `3s` when `fs.watch` is attached (3–6.6× fewer idle syscalls with instant `fs.watch` wakeup).
+- **`scripts/build-patched-codex.sh` sibling binary build & Cargo git-cli reliability**:
+  - Fixed `cargo build --release` invocation to explicitly pass both `--bin codex --bin codex-exec-server` in one unified build pass, resolved patch filenames dynamically from the requested tag, respected `CODEX_BRIDGE_HOME` / `INSTALL_DIR` / `BUILD_ROOT` overrides, added `strip -x` + ad-hoc `codesign`, enabled `CARGO_NET_GIT_FETCH_WITH_CLI=true` to avoid macOS libgit2 SecureTransport failures cloning `googlesource.com` submodules, and gated completion on a live XNU Seatbelt `deny process-exec` verification probe.
 
 ## v3.1.0
 

@@ -4,11 +4,11 @@
 
 Not a Codex wrapper. Not a chat bridge. Not a review-only plugin. Not a multi-agent terminal.
 
-`codex-bridge` v3.1 is a **run-scoped MCP execution and evidence kernel**: Codex executes inside isolated snapshot repositories, your MCP agent (Antigravity, Claude Code, Cursor, etc.) plans and reviews, and every handoff is grounded in out-of-band Git tree evidence and recoverable 3-way merges.
+`codex-bridge` v3.2 is a **run-scoped MCP execution and evidence kernel**: Codex executes inside isolated snapshot repositories, your MCP agent (Antigravity, Claude Code, Cursor, etc.) plans and reviews, and every handoff is grounded in out-of-band Git tree evidence and recoverable 3-way merges.
 
 ```
 MCP Client (Antigravity / Claude Code / Cursor)
-   ──[MCP stdio]──▶ codex-bridge v3.1 ──▶ Codex CLI (or private kernel-patched binary)
+   ──[MCP stdio]──▶ codex-bridge v3.2 ──▶ Codex CLI (or private kernel-patched binary)
                          │
                          ├─ isolated snapshot repo + out-of-band evidence.git
                          ├─ private 3-way merge-tree & crash-recoverable apply
@@ -92,7 +92,7 @@ On macOS, launching `/Applications/Google Chrome.app` (even `--headless`) or Pla
 | --- | --- |
 | `codex_exec` | Start a run. Params: `task`, `cwd`, `sandbox`, `isolation` (`inplace`\|`worktree`), `base` (ref or `working_tree`), `prepare`, `idempotency_key`, `idle_attention_seconds` (default `900`), `idle_timeout` (default `null`), `timeout` (default `null`), `execution_mode`, `wait_budget_seconds`, `return_view` (`full`\|`summary`), `model`, `effort`, `acceptance`, `non_goals`, `output_schema`, `grants_mcp` |
 | `codex_resume` | Continue an existing session by `session_id` (inherits snapshot workspace, `evidence.git`, `effort`, budgets, and shadow `CODEX_HOME`). Params: `session_id`, `task`, `idempotency_key`, `effort`, `idle_attention_seconds`, `idle_timeout`, `timeout`, `acceptance`, `non_goals`, `return_view` |
-| `codex_sessions` | Orchestrate and inspect runs. Actions: `list`, `get`, `stop`, `doctor`, `apply`, `cleanup`. `get` params: `run_id` or `run_ids[]`, `cursor`, `view` (`status`\|`summary`\|`diff`\|`output`\|`review`), `wait_seconds`, `wait_for` (`terminal`\|`progress`), `since_seq`, `max_chars`. `apply` params: `run_id`, `dry_run`, `cleanup`, `scope` (`auto`\|`worktree`\|`run`), `allow_partial`, `idempotency_key` |
+| `codex_sessions` | Orchestrate and inspect runs. Actions: `list`, `get`, `stop`, `doctor`, `apply`, `cleanup`, `gc`. `get` params: `run_id` or `run_ids[]`, `cursor`, `view` (`status`\|`summary`\|`diff`\|`output`\|`review`), `wait_seconds` (`0..3600`, streams MCP `notifications/progress` keepalives), `wait_for` (`terminal`\|`progress`), `since_seq`, `max_chars`. `apply` params: `run_id`, `dry_run`, `cleanup`, `scope` (`auto`\|`worktree`\|`run`), `allow_partial`, `idempotency_key`. `gc` params: `max_age_hours` |
 
 ## Repository structure
 
@@ -114,6 +114,7 @@ scripts/
 ├── install-patched-codex.sh  Fast SHA-256 + Seatbelt-verified prebuilt installer from GitHub Releases
 └── build-patched-codex.sh    Reproducible from-source builder for ~/.codex-bridge/bin/ private codex suite
 .github/workflows/
+├── ci.yml                    Automated build & deterministic test CI on Ubuntu and macOS
 └── build-patched-codex.yml   macOS arm64 release builder (manual workflow_dispatch / codex-v* tags)
 test/               Deterministic unit, bridge, grants, worker, script, and chaos tests
 SKILL.md            Agent operational playbook (compatible with Antigravity / Claude Code / Codex skills)
@@ -128,10 +129,7 @@ SKILL.md            Agent operational playbook (compatible with Antigravity / Cl
   "mcpServers": {
     "codex-bridge": {
       "command": "node",
-      "args": ["/absolute/path/to/codex-bridge/dist/index.js"],
-      "env": {
-        "CODEX_BRIDGE_MAX_WAIT_SECONDS": "60"
-      }
+      "args": ["/absolute/path/to/codex-bridge/dist/index.js"]
     }
   }
 }
@@ -155,7 +153,7 @@ claude mcp add codex-bridge -- node /absolute/path/to/codex-bridge/dist/index.js
 | --- | --- |
 | `CODEX_BINARY` | Explicit path to `codex` CLI (auto-discovered from `~/.codex-bridge/bin/codex`, `Codex.app`, `~/.local/bin`, standalone, Homebrew, and `PATH` by default) |
 | `CODEX_BRIDGE_HOME` | Override durable state root (default `~/.codex-bridge`) |
-| `CODEX_BRIDGE_MAX_WAIT_SECONDS` | Clamp max long-poll / sync wait seconds (`10..600`, default `240`) for clients with tighter MCP timeouts |
+| `CODEX_BRIDGE_MAX_WAIT_SECONDS` | Optional hard ceiling for long-poll / sync wait seconds (`10..3600`, or `0`/`unlimited`; unset defaults to `3600` because waits stream native MCP `notifications/progress` keepalives and honor client cancellation) |
 | `CODEX_BRIDGE_DEFAULT_IDLE_TIMEOUT` | Override default activity-based `idle_timeout` in seconds (`0` disables, `10..7200`, default `null`) |
 | `CODEX_BRIDGE_DEFAULT_IDLE_ATTENTION` | Override default observed-silence `idle_attention_seconds` (`0` disables, `10..7200`, default `900`) |
 | `CODEX_BRIDGE_DENY_EXEC_SUBPATHS` | macOS only: override colon-delimited browser bundle/cache subpaths denied at XNU Seatbelt `process-exec` level |

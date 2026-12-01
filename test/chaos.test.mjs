@@ -584,3 +584,85 @@ test("chaos: darwin sandboxed run provisions read-only browser deny rules and HO
 	}
 	await bridge.call("codex_sessions", { action: "cleanup", run_id: r.run_id });
 });
+
+// ── 14. Wait AbortSignal leak-freedom, workspace mcp-home cleanup, & bounded GC ─
+test("chaos: waitForRuns aborts cleanly via AbortSignal with zero leaked dir watchers", async () => {
+	setStubControl({ mode: "hang" });
+	const run = await bridge.call("codex_exec", { task: "abort wait test", cwd: repo, isolation: "worktree", execution_mode: "async" });
+	await waitFor(async () => {
+		const s = await bridge.call("codex_sessions", { action: "get", run_id: run.run_id, view: "status" });
+		return s.status === "running";
+	});
+	const ac = new AbortController();
+	const t0 = Date.now();
+	setTimeout(() => ac.abort(), 150);
+	const ready = await progress.waitForRuns({
+		runIds: [run.run_id],
+		timeoutMs: 30_000,
+		waitFor: "terminal",
+		signal: ac.signal,
+	});
+	const elapsed = Date.now() - t0;
+	assert.deepEqual(ready, []);
+	assert.ok(elapsed < 3000, `expected immediate abort, took ${elapsed}ms`);
+	assert.equal(progress.activeDirWatcherCount(), 0, "no leaked fs.watch handles after abort");
+
+	await bridge.call("codex_sessions", { action: "stop", run_id: run.run_id });
+	await bridge.call("codex_sessions", { action: "get", run_id: run.run_id, view: "status", wait_seconds: 15 });
+	const runMeta = progress.readRunMeta(progress.getRunDir(run.run_id));
+	assert.equal(existsSync(runMeta.mcpHome), true, "mcp-home exists before cleanup");
+	await bridge.call("codex_sessions", { action: "cleanup", run_id: run.run_id });
+	assert.equal(existsSync(runMeta.mcpHome), false, "cleanup immediately removes dead workspace mcp-home");
+});
+
+test("chaos: runRootedGc sweeps abandoned >7d workspaces, prunes shadow caches, and preserves resumable files", async () => {
+	const oldDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+
+	// 1. Abandoned >7d workspace referenced by an old session pointer (formerly pinned forever!)
+	const staleWsId = randomUUID();
+	const staleWsDir = state.workspaceDir(staleWsId);
+	const staleSrc = join(staleWsDir, "src");
+	mkdirSync(staleSrc, { recursive: true });
+	state.writeWorkspaceMeta({
+		workspaceId: staleWsId, kind: "snapshot", parentGitRoot: repo, srcDir: staleSrc,
+		evidenceGitDir: null, baseSpec: "HEAD", originCommit: null, originTree: null,
+		appliedWatermarks: {}, createdAt: oldDate.toISOString(),
+	});
+	const staleSid = `stale-sess-${randomUUID()}`;
+	state.upsertSessionRecord(staleSid, randomUUID(), { workspaceId: staleWsId, cwd: staleSrc });
+	const staleSessPath = join(state.SESSIONS_DIR, `${state.sessionFileHash(staleSid)}.json`);
+	const staleRec = JSON.parse(readFileSync(staleSessPath, "utf8"));
+	staleRec.updatedAt = oldDate.toISOString();
+	writeFileSync(staleSessPath, JSON.stringify(staleRec));
+	utimesSync(staleWsDir, oldDate, oldDate);
+	utimesSync(staleSessPath, oldDate, oldDate);
+
+	// 2. Recent completed run whose mcp-home accumulated rebuildable cache/ + plugins/
+	const recentRunId = randomUUID();
+	const recentDir = progress.createRunDir(recentRunId);
+	const recentMcp = join(recentDir, "mcp-home");
+	mkdirSync(join(recentMcp, "cache", "remote_plugin_catalog"), { recursive: true });
+	mkdirSync(join(recentMcp, "plugins", "cache"), { recursive: true });
+	mkdirSync(join(recentMcp, "sessions"), { recursive: true });
+	writeFileSync(join(recentMcp, "config.toml"), 'model = "gpt-test"\n');
+	writeFileSync(join(recentMcp, "sessions", "rollout.jsonl"), "{}\n");
+	writeFileSync(join(recentMcp, "cache", "remote_plugin_catalog", "big.json"), Buffer.alloc(32 * 1024, 65));
+	writeFileSync(join(recentMcp, "plugins", "cache", "plug.bin"), Buffer.alloc(32 * 1024, 66));
+	progress.writeRunMeta(recentDir, {
+		runId: recentRunId, cwd: repo, gitRoot: repo, sandbox: "read-only", mcpHome: recentMcp,
+		task: "recent", sessionName: "recent", maxDiffChars: 1000, allowNonGit: false,
+		allowLargeUntracked: false, dangerAck: false, createdAt: new Date().toISOString(),
+	});
+	progress.writeReviewPacket(recentDir, { run_id: recentRunId, status: "completed" });
+
+	const gc = state.runRootedGc(7 * 24 * 60 * 60 * 1000);
+	assert.equal(existsSync(staleWsDir), false, "abandoned >7d workspace must be reclaimed");
+	assert.equal(existsSync(staleSessPath), false, "stale session pointer must be reclaimed");
+	assert.ok(gc.removedWorkspaces >= 1);
+	assert.ok(gc.removedSessions >= 1);
+	assert.ok(gc.prunedCacheDirs >= 2);
+	assert.equal(existsSync(join(recentMcp, "cache")), false, "rebuildable cache pruned on sealed run");
+	assert.equal(existsSync(join(recentMcp, "plugins")), false, "rebuildable plugins pruned on sealed run");
+	assert.equal(existsSync(join(recentMcp, "config.toml")), true, "config.toml preserved for resume");
+	assert.equal(existsSync(join(recentMcp, "sessions", "rollout.jsonl")), true, "sessions preserved for resume");
+});
