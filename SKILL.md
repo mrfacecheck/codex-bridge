@@ -3,7 +3,7 @@ name: codex-bridge
 description: Delegate implementation, multi-file edits, test authoring, or second-opinion review to OpenAI Codex CLI via the codex-bridge MCP server with isolated snapshot repos, out-of-band Git tree evidence, private 3-way merge apply, wait-any orchestration, and macOS Seatbelt kernel browser protection. Use when collaborating with Codex or orchestrating Codex workers.
 ---
 
-# codex-bridge v3.1 Workflow
+# codex-bridge v3.2 Workflow
 
 `codex-bridge` is a run-scoped MCP execution and evidence kernel between a planning/review agent and OpenAI Codex CLI (`codex_exec`, `codex_resume`, `codex_sessions`).
 
@@ -54,9 +54,9 @@ Verify:
 
 - **Single worker**:
   ```json
-  codex_sessions({ "action": "get", "run_id": "<run_id>", "view": "summary", "wait_seconds": 240 })
+  codex_sessions({ "action": "get", "run_id": "<run_id>", "view": "summary", "wait_seconds": 300 })
   ```
-  Defaults to `wait_for: "terminal"` — wakes on completion/failure, `liveness: "unknown"`, first unacked `attention`, or wait deadline.
+  Defaults to `wait_for: "terminal"` — wakes on completion/failure, `liveness: "unknown"`, first unacked `attention`, or wait deadline (up to `3600s`, streaming native MCP `notifications/progress` keepalives and honoring client cancellation).
 - **Parallel workers (native wait-any multiplexer)**:
   ```json
   codex_sessions({
@@ -64,11 +64,12 @@ Verify:
     "run_ids": ["<r1>", "<r2>", "<r3>"],
     "cursor": { "<r1>": 12, "<r2>": 7 },
     "view": "summary",
-    "wait_seconds": 240
+    "wait_seconds": 300
   })
   ```
   Returns `ready` (all runs matching predicate), updated `cursor` (pass back on next wait so already-consumed terminal states/attentions do not re-wake), and per-run views with per-item missing-run isolation.
 - Stream live step ticks only when needed via `"view": "status", "wait_for": "progress", "since_seq": <last_seq>`.
+- Run on-demand session-rooted garbage collection anytime via `codex_sessions({ "action": "gc" })` (automatic on startup & hourly).
 
 ### Attention & Recovery Matrix
 

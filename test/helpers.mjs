@@ -16,6 +16,7 @@ export function spawnBridge(extraEnv = {}) {
 		env: { ...process.env, CODEX_BINARY: STUB_CODEX, ...extraEnv },
 	});
 	const pending = new Map();
+	const notifications = [];
 	let nextId = 10;
 	let buf = "";
 	let stderr = "";
@@ -33,6 +34,8 @@ export function spawnBridge(extraEnv = {}) {
 				pending.delete(msg.id);
 				clearTimeout(p.timer);
 				msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
+			} else if (msg.id == null && msg.method) {
+				notifications.push(msg);
 			}
 		}
 	});
@@ -43,9 +46,23 @@ export function spawnBridge(extraEnv = {}) {
 		pending.set(id, { resolve, reject, timer });
 		proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
 	});
+	const rpcWithId = (method, params, timeoutMs = 60_000) => {
+		const id = nextId++;
+		const promise = new Promise((resolve, reject) => {
+			const timer = setTimeout(() => { if (pending.delete(id)) reject(new Error(`${method} timeout`)); }, timeoutMs);
+			timer.unref?.();
+			pending.set(id, { resolve, reject, timer });
+			proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+		});
+		return { id, promise };
+	};
 	return {
 		proc,
+		notifications,
 		get stderr() { return stderr; },
+		notify(method, params = {}) {
+			proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+		},
 		async init() {
 			const res = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1" } });
 			proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
@@ -54,10 +71,22 @@ export function spawnBridge(extraEnv = {}) {
 		async listTools() {
 			return rpc("tools/list", {});
 		},
-		async call(name, args) {
-			const r = await rpc("tools/call", { name, arguments: args }, 120_000);
+		async call(name, args, meta) {
+			const params = meta ? { name, arguments: args, _meta: meta } : { name, arguments: args };
+			const r = await rpc("tools/call", params, 120_000);
 			const text = r?.content?.[0]?.text;
 			try { return JSON.parse(text); } catch { return { raw: text }; }
+		},
+		callWithHandle(name, args, meta) {
+			const params = meta ? { name, arguments: args, _meta: meta } : { name, arguments: args };
+			const { id, promise } = rpcWithId("tools/call", params, 120_000);
+			return {
+				id,
+				promise: promise.then((r) => {
+					const text = r?.content?.[0]?.text;
+					try { return JSON.parse(text); } catch { return { raw: text }; }
+				}),
+			};
 		},
 		close() { try { proc.kill("SIGKILL"); } catch {} },
 	};

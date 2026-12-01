@@ -35,6 +35,28 @@ export const SAFE_DEFAULT_KEYS = new Set([
   "model_provider",
 ]);
 
+/**
+ * Non-worker Codex CLI features explicitly disabled in every shadow CODEX_HOME.
+ * Empirically verified on codex-cli 0.166.0: leaving these enabled causes every
+ * fresh shadow home to prefetch ~146 MB of remote_plugin_catalog + curated plugins
+ * and adds ~2s startup latency, despite zero plugins being enabled. Unknown keys
+ * are silently ignored by other Codex CLI versions.
+ */
+export const SHADOW_DISABLED_FEATURES: readonly string[] = [
+  "plugins",
+  "remote_plugin",
+  "plugin_discovery_prefetch",
+  "plugin_sharing",
+  "apps",
+  "browser_use",
+  "browser_use_external",
+  "browser_use_full_cdp_access",
+  "in_app_browser",
+  "computer_use",
+  "in_app_updates",
+  "daemon_auto_start",
+];
+
 function realCodexHome(): string {
   return process.env.CODEX_HOME || path.join(homedir(), ".codex");
 }
@@ -384,6 +406,7 @@ export function resolveMcpHome(
   const sections: string[] = [];
   if (safeDefaults.topLevelLines.length) sections.push(safeDefaults.topLevelLines.join("\n"));
   if (safeDefaults.providerBlock) sections.push(safeDefaults.providerBlock);
+  sections.push(`[features]\n${SHADOW_DISABLED_FEATURES.map((f) => `${f} = false`).join("\n")}`);
   sections.push(`[projects.${JSON.stringify(runCwd)}]\ntrust_level = "trusted"`);
   for (const n of grants.mcp) sections.push(blocks.get(n)!);
   writeFileSync(path.join(codexHome, "config.toml"), sections.join("\n\n") + "\n", { mode: 0o600 });

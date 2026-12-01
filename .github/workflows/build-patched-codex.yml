@@ -110,6 +110,7 @@ jobs:
         env:
           BUILD_ROOT: ${{ runner.temp }}/build/codex-${{ steps.meta.outputs.ver }}
           INSTALL_DIR: ${{ runner.temp }}/dist
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euo pipefail
           ./scripts/build-patched-codex.sh "${{ steps.meta.outputs.codex_tag }}"

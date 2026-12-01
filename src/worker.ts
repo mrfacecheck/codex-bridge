@@ -13,7 +13,8 @@ import {
 import {
   claimRunLaunch, writeStartedRecord, readStartedRecord, writeRunSessionRecord,
   upsertSessionRecord, acquireLease, currentBootId, readWorkspaceMeta, readCancelIntent,
-  createObserverClock, sampleObserverClock, recordObserverActivity, type OwnedLease,
+  createObserverClock, sampleObserverClock, recordObserverActivity, pruneShadowHomeCaches,
+  type OwnedLease,
 } from "./state.js";
 import {
   CODEX_BINARY, buildCodexEnv, normalizeCwd, resolveExecContext,
@@ -444,6 +445,7 @@ async function main() {
     });
   } finally {
     cleanupSnapshots(bT, aT);
+    try { pruneShadowHomeCaches(meta.mcpHome); } catch {}
     wl?.release();
     lease?.release();
   }
@@ -905,12 +907,12 @@ function runCodexWorker(params: WorkerCodexParams): Promise<WorkerCodexResult> {
       dirWatcher.on("error", () => { try { dirWatcher?.close(); } catch {} dirWatcher = undefined; });
     } catch {}
 
-    // Fast fallback tail + cancel poll (150ms)
+    // Safety-net fallback tail + cancel poll: 1s when fs.watch is active (instant wakeup), 150ms only if watch failed.
     const tailTimer = setInterval(() => {
       if (settled) return;
       drainStdoutFile(false);
       checkCancel();
-    }, 150);
+    }, dirWatcher ? 1000 : 150);
     tailTimer.unref?.();
 
     // Sleep-immune 2s observer + heartbeat + attention / explicit idle budget timer

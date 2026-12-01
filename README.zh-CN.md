@@ -4,11 +4,11 @@
 
 不是 Codex 包装器。不是聊天桥接。不是只读审查插件。不是多 agent 终端。
 
-`codex-bridge` v3.1 是一个**基于单次运行作用域的 MCP 执行与证据内核**：Codex 在独立快照仓库中执行，上层 MCP 智能体（Antigravity、Claude Code、Cursor 等）负责规划与审查，每一次交接都锚定在旁路 Git 树证据与可恢复 3-way 合并之上。
+`codex-bridge` v3.2 是一个**基于单次运行作用域的 MCP 执行与证据内核**：Codex 在独立快照仓库中执行，上层 MCP 智能体（Antigravity、Claude Code、Cursor 等）负责规划与审查，每一次交接都锚定在旁路 Git 树证据与可恢复 3-way 合并之上。
 
 ```
 MCP 客户端 (Antigravity / Claude Code / Cursor)
-   ──[MCP stdio]──▶ codex-bridge v3.1 ──▶ Codex CLI（或桥接私有内核补丁版）
+   ──[MCP stdio]──▶ codex-bridge v3.2 ──▶ Codex CLI（或桥接私有内核补丁版）
                          │
                          ├─ 独立快照仓库 + 旁路 evidence.git 证据库
                          ├─ 私有 3-way merge-tree 与崩溃可恢复落盘
@@ -92,7 +92,7 @@ codex_sessions apply
 | --- | --- |
 | `codex_exec` | 启动任务。参数：`task`、`cwd`、`sandbox`、`isolation`（`inplace`\|`worktree`）、`base`（ref 或 `working_tree`）、`prepare`、`idempotency_key`、`idle_attention_seconds`（默认 `900`）、`idle_timeout`（默认 `null`）、`timeout`（默认 `null`）、`execution_mode`、`wait_budget_seconds`、`return_view`（`full`\|`summary`）、`model`、`effort`、`acceptance`、`non_goals`、`output_schema`、`grants_mcp` |
 | `codex_resume` | 按 `session_id` 续跑同一会话（继承快照工作区、`evidence.git`、`effort`、预算与影子 `CODEX_HOME`）。参数：`session_id`、`task`、`idempotency_key`、`effort`、`idle_attention_seconds`、`idle_timeout`、`timeout`、`acceptance`、`non_goals`、`return_view` |
-| `codex_sessions` | 编排与诊断。动作：`list`、`get`、`stop`、`doctor`、`apply`、`cleanup`。`get` 参数：`run_id` 或 `run_ids[]`、`cursor`、`view`（`status`\|`summary`\|`diff`\|`output`\|`review`）、`wait_seconds`、`wait_for`（`terminal`\|`progress`）、`since_seq`、`max_chars`。`apply` 参数：`run_id`、`dry_run`、`cleanup`、`scope`（`auto`\|`worktree`\|`run`）、`allow_partial`、`idempotency_key` |
+| `codex_sessions` | 编排与诊断。动作：`list`、`get`、`stop`、`doctor`、`apply`、`cleanup`、`gc`。`get` 参数：`run_id` 或 `run_ids[]`、`cursor`、`view`（`status`\|`summary`\|`diff`\|`output`\|`review`）、`wait_seconds`（`0..3600`，原生推送 MCP `notifications/progress` 保活）、`wait_for`（`terminal`\|`progress`）、`since_seq`、`max_chars`。`apply` 参数：`run_id`、`dry_run`、`cleanup`、`scope`（`auto`\|`worktree`\|`run`）、`allow_partial`、`idempotency_key`。`gc` 参数：`max_age_hours` |
 
 ## 仓库结构
 
@@ -114,6 +114,7 @@ scripts/
 ├── install-patched-codex.sh  从 GitHub Release 秒装预编译套件（SHA-256 + Seatbelt 实测校验）
 └── build-patched-codex.sh    从源码一键复现构建 ~/.codex-bridge/bin/ 私有补丁套件
 .github/workflows/
+├── ci.yml                    Ubuntu 与 macOS 自动化构建与确定性测试 CI
 └── build-patched-codex.yml   macOS arm64 自动编译并发布 Release（手动触发或 codex-v* tag）
 test/               确定性单元、桥接、授权、worker、脚本与混沌测试
 SKILL.md            智能体协作规范（兼容 Antigravity / Claude Code / Codex Skills）
@@ -128,10 +129,7 @@ SKILL.md            智能体协作规范（兼容 Antigravity / Claude Code / C
   "mcpServers": {
     "codex-bridge": {
       "command": "node",
-      "args": ["/absolute/path/to/codex-bridge/dist/index.js"],
-      "env": {
-        "CODEX_BRIDGE_MAX_WAIT_SECONDS": "60"
-      }
+      "args": ["/absolute/path/to/codex-bridge/dist/index.js"]
     }
   }
 }
@@ -155,7 +153,7 @@ claude mcp add codex-bridge -- node /absolute/path/to/codex-bridge/dist/index.js
 | --- | --- |
 | `CODEX_BINARY` | 显式指定 `codex` 路径（默认优先探测 `~/.codex-bridge/bin/codex`，其次 `Codex.app`、`~/.local/bin`、standalone、Homebrew 与 `PATH`） |
 | `CODEX_BRIDGE_HOME` | 重定向持久化状态目录（默认 `~/.codex-bridge`） |
-| `CODEX_BRIDGE_MAX_WAIT_SECONDS` | 限制长轮询与同步等待上限（`10..600`，默认 `240`），适配较紧的 MCP 客户端超时 |
+| `CODEX_BRIDGE_MAX_WAIT_SECONDS` | 可选服务端等待硬上限（`10..3600`，或 `0`/`unlimited`；未设置时默认 `3600`，等待期间原生推送 MCP `notifications/progress` 保活并响应客户端取消） |
 | `CODEX_BRIDGE_DEFAULT_IDLE_TIMEOUT` | 覆盖默认活性看门狗 `idle_timeout` 秒数（`0` 禁用，`10..7200`，默认 `null`） |
 | `CODEX_BRIDGE_DEFAULT_IDLE_ATTENTION` | 覆盖默认静默提醒阈值 `idle_attention_seconds`（`0` 禁用，`10..7200`，默认 `900`） |
 | `CODEX_BRIDGE_DENY_EXEC_SUBPATHS` | 仅 macOS：覆盖冒号分隔的浏览器 bundle/缓存路径列表，由私有补丁 `codex` 在 XNU Seatbelt `process-exec` 层拦截 |

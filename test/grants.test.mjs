@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 const grants = await import("../dist/grants.js").catch(() => null);
 
@@ -31,7 +31,14 @@ test("extractServerBlocks pulls verbatim sections incl. env subtable", () => {
   assert.equal(b.has("projects"), false);
 });
 
-test("resolveMcpHome live: zero grants → empty surface; granted kept; ungranted absent", () => {
+test("resolveMcpHome live: zero grants → empty surface; granted kept; ungranted absent", (t) => {
+  const realCfgPath = path.join(process.env.CODEX_HOME || path.join(homedir(), ".codex"), "config.toml");
+  const isStub = (process.env.CODEX_BINARY || "").endsWith("stub-codex.mjs");
+  const hasYouServer = existsSync(realCfgPath) && /\[mcp_servers\.you\]/.test(readFileSync(realCfgPath, "utf8"));
+  if (isStub || !hasYouServer) {
+    t.skip("requires local codex CLI + ~/.codex/config.toml with [mcp_servers.you]");
+    return;
+  }
   const runDir = mkdtempSync(path.join(tmpdir(), "cb-grants-"));
   try {
     const none = grants.resolveMcpHome(grants.normalizeGrants({ mcp: [] }), "/tmp", runDir);
@@ -197,4 +204,18 @@ test("extractSafeCodexDefaults ignores spoofed provider headers inside multi-lin
   const res = grants.extractSafeCodexDefaults(toml);
   assert.ok(res.providerBlock.includes("https://good.example"));
   assert.ok(!res.providerBlock.includes("evil.invalid"));
+});
+
+test("resolveMcpHome writes [features] disabling plugins, remote_plugin, apps, browser_use, and daemon_auto_start", () => {
+  const runDir = mkdtempSync(path.join(tmpdir(), "cb-grants-feat-"));
+  try {
+    const out = grants.resolveMcpHome(grants.normalizeGrants({ mcp: [] }), "/tmp", runDir);
+    const cfg = readFileSync(path.join(out.codexHome, "config.toml"), "utf8");
+    assert.match(cfg, /^\[features\]$/m);
+    for (const key of ["plugins", "remote_plugin", "plugin_discovery_prefetch", "apps", "browser_use", "computer_use", "daemon_auto_start"]) {
+      assert.match(cfg, new RegExp(`^${key} = false$`, "m"), `expected ${key} = false in shadow config.toml`);
+    }
+  } finally {
+    rmSync(runDir, { recursive: true, force: true });
+  }
 });

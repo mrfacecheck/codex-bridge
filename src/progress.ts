@@ -9,12 +9,13 @@ import {
   type ReviewPacketLike, type EventSummary, type TokenUsage, type CommandStats,
 } from "./types.js";
 import {
-  BASE_DIR, RUNS_DIR, PROJECTS_DIR, SESSIONS_DIR,
+  BASE_DIR, RUNS_DIR, PROJECTS_DIR, SESSIONS_DIR, WORKSPACES_DIR, WT_DIR,
+  APPLIES_DIR, IDEMPOTENCY_DIR, TOMBSTONES_DIR,
   ensureDir, writeJsonDurable, writeJsonFast, readJson,
   hasLaunchClaim, readStartedRecord, readRunSessionRecord, writeRunSessionRecord,
   writeCancelIntent, upsertSessionRecord, readSessionRecord, sessionFileHash,
   probePidLivenessSync, probePidLivenessAsync, commandMatchesWorker, commandMatchesCodex,
-  forceReleaseLeaseIfGone, runRootedGc, readWorkspaceMeta,
+  forceReleaseLeaseIfGone, runRootedGc, readWorkspaceMeta, dirSizeBytes, type GcSummary,
 } from "./state.js";
 import {
   captureTreeIntoEvidence, collectEvidenceDiff, listTreePaths, pushCap, pushUniqCap, appendCap, sanitize,
@@ -657,6 +658,7 @@ export function listRuns(): { runId: string; meta: RunMeta; progress: ProgressSt
   const result: { runId: string; meta: RunMeta; progress: ProgressState | null }[] = [];
   try {
     for (const name of readdirSync(RUNS_DIR)) {
+      if (!RUN_ID_RE.test(name)) continue;
       const runDir = path.join(RUNS_DIR, name);
       const meta = readRunMeta(runDir);
       if (!meta) continue;
@@ -668,24 +670,76 @@ export function listRuns(): { runId: string; meta: RunMeta; progress: ProgressSt
 }
 
 // ── Cleanup (Session-Rooted GC) ──────────────────────────────────
-export function cleanOldRuns(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
-  runRootedGc(maxAgeMs);
+export function cleanOldRuns(maxAgeMs = 7 * 24 * 60 * 60 * 1000): GcSummary {
+  lastCleanupAt = Date.now();
+  return runRootedGc(maxAgeMs);
 }
 
 // ── Stats (for doctor) ───────────────────────────────────────────
-export function durableStateStats(): { totalBytes: number; runCount: number; sessionPointerCount: number; oldestRun?: string } {
-  let totalBytes = 0; let runCount = 0; let sessionPointerCount = 0; let oldestRun: string | undefined;
+export interface DurableStateStats {
+  totalBytes: number;
+  runsBytes: number;
+  workspacesBytes: number;
+  legacyWtBytes: number;
+  metaBytes: number;
+  runCount: number;
+  sessionPointerCount: number;
+  projectPointerCount: number;
+  oldestRun?: string;
+  oldestRunAt?: string;
+}
+
+export function durableStateStats(): DurableStateStats {
+  let runsBytes = 0;
+  let runCount = 0;
+  let oldestRun: string | undefined;
+  let oldestRunMs = Infinity;
+  let oldestRunAt: string | undefined;
   try {
-    const runs = readdirSync(RUNS_DIR);
-    runCount = runs.length;
-    for (const name of runs) {
+    for (const name of readdirSync(RUNS_DIR)) {
       const runDir = path.join(RUNS_DIR, name);
-      try { const entries = readdirSync(runDir); for (const e of entries) { try { totalBytes += statSync(path.join(runDir, e)).size; } catch {} } } catch {}
+      runsBytes += dirSizeBytes(runDir);
+      if (!RUN_ID_RE.test(name)) continue;
+      let st;
+      try { st = statSync(runDir); } catch { continue; }
+      if (!st.isDirectory()) continue;
+      runCount++;
+      const meta = readRunMeta(runDir);
+      const ts = meta?.createdAt ? Date.parse(meta.createdAt) : st.mtimeMs;
+      const effectiveMs = Number.isFinite(ts) ? ts : st.mtimeMs;
+      if (effectiveMs < oldestRunMs) {
+        oldestRunMs = effectiveMs;
+        oldestRun = name;
+        oldestRunAt = meta?.createdAt || new Date(st.mtimeMs).toISOString();
+      }
     }
-    if (runs.length > 0) { const sorted = runs.sort(); oldestRun = sorted[0]; }
   } catch {}
-  try { sessionPointerCount = readdirSync(SESSIONS_DIR).length; } catch {}
-  return { totalBytes, runCount, sessionPointerCount, oldestRun };
+
+  const workspacesBytes = existsSync(WORKSPACES_DIR) ? dirSizeBytes(WORKSPACES_DIR) : 0;
+  const legacyWtBytes = existsSync(WT_DIR) ? dirSizeBytes(WT_DIR) : 0;
+  const metaDirs = [SESSIONS_DIR, PROJECTS_DIR, APPLIES_DIR, IDEMPOTENCY_DIR, TOMBSTONES_DIR];
+  let metaBytes = 0;
+  for (const d of metaDirs) {
+    if (existsSync(d)) metaBytes += dirSizeBytes(d);
+  }
+
+  let sessionPointerCount = 0;
+  let projectPointerCount = 0;
+  try { sessionPointerCount = readdirSync(SESSIONS_DIR).filter((n) => n.endsWith(".json")).length; } catch {}
+  try { projectPointerCount = readdirSync(PROJECTS_DIR).filter((n) => n.endsWith(".json")).length; } catch {}
+
+  return {
+    totalBytes: runsBytes + workspacesBytes + legacyWtBytes + metaBytes,
+    runsBytes,
+    workspacesBytes,
+    legacyWtBytes,
+    metaBytes,
+    runCount,
+    sessionPointerCount,
+    projectPointerCount,
+    oldestRun,
+    oldestRunAt,
+  };
 }
 
 // ── Shared Directory Watch Multiplexer (Anti-Lost-Wakeup) ────────
@@ -695,7 +749,12 @@ interface DirWatchEntry {
 }
 const sharedDirWatchers = new Map<string, DirWatchEntry>();
 
-function subscribeRunDir(runDir: string, listener: () => void): () => void {
+/** Exposed for leak-verification tests. */
+export function activeDirWatcherCount(): number {
+  return sharedDirWatchers.size;
+}
+
+function subscribeRunDir(runDir: string, listener: () => void): { unsub: () => void; watching: boolean } {
   let entry = sharedDirWatchers.get(runDir);
   if (!entry) {
     try {
@@ -715,19 +774,28 @@ function subscribeRunDir(runDir: string, listener: () => void): () => void {
       entry = { watcher, listeners };
       sharedDirWatchers.set(runDir, entry);
     } catch {
-      return () => {};
+      return { unsub: () => {}, watching: false };
     }
   }
   entry.listeners.add(listener);
-  return () => {
-    const cur = sharedDirWatchers.get(runDir);
-    if (!cur) return;
-    cur.listeners.delete(listener);
-    if (cur.listeners.size === 0) {
-      sharedDirWatchers.delete(runDir);
-      try { cur.watcher.close(); } catch {}
-    }
+  return {
+    watching: true,
+    unsub: () => {
+      const cur = sharedDirWatchers.get(runDir);
+      if (!cur) return;
+      cur.listeners.delete(listener);
+      if (cur.listeners.size === 0) {
+        sharedDirWatchers.delete(runDir);
+        try { cur.watcher.close(); } catch {}
+      }
+    },
   };
+}
+
+export interface WaitProgressUpdate {
+  elapsedSec: number;
+  totalSec: number;
+  message: string;
 }
 
 export interface WaitRunsOptions {
@@ -736,19 +804,22 @@ export interface WaitRunsOptions {
   waitFor: "terminal" | "progress";
   cursor?: Record<string, number>;
   wakeOnAttention?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (update: WaitProgressUpdate) => void;
+  progressIntervalMs?: number;
 }
 
 /**
  * Race-free shared multi-run wait multiplexer (wait-any semantics):
  *   1. Read predicate
- *   2. Register shared dir watchers
+ *   2. Register shared dir watchers + AbortSignal handler
  *   3. Re-read predicate (closes lost-wakeup window!)
- *   4. Wait for watcher wakeup or fallback tick (zero `ps` in hot path!)
- *   5. Return all currently ready run IDs (or empty on deadline).
+ *   4. Emit live MCP progress/keepalive notifications while waiting
+ *   5. Return all currently ready run IDs (or empty on deadline / abort).
  */
 export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
   const uniqueIds = [...new Set(opts.runIds)];
-  if (uniqueIds.length === 0) return [];
+  if (uniqueIds.length === 0 || opts.signal?.aborted) return [];
 
   const initialSeq: Record<string, number> = {};
   const initialAttentionRev: Record<string, number> = {};
@@ -759,8 +830,14 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
     initialAttentionRev[rid] = opts.cursor?.[rid] ?? p?.attention?.revision ?? -1;
   }
 
+  let latestSnapshotMessage = "";
+  let latestAggregateSeq = 0;
+
   const evaluateReady = async (): Promise<string[]> => {
     const ready: string[] = [];
+    let activeCount = 0;
+    let seqSum = 0;
+    let sampleMessage = "";
     for (const rid of uniqueIds) {
       if (!runDirExists(rid)) {
         ready.push(rid);
@@ -771,6 +848,7 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
       const rec = await reconcileRunAsync(rd);
       const cursorVal = opts.cursor?.[rid];
       const curRev = rec.progress?.revision ?? rec.progress?.seq ?? 0;
+      seqSum += curRev;
 
       if (rec.review) {
         // In cursor mode (multi-run wait_any), skip terminal runs already acked at >= current revision
@@ -800,26 +878,58 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
 
       if (opts.waitFor === "progress" && rec.progress && rec.progress.seq > (initialSeq[rid] ?? 0)) {
         ready.push(rid);
+        continue;
+      }
+
+      activeCount++;
+      if (!sampleMessage && rec.progress?.message) {
+        sampleMessage = rec.progress.message;
       }
     }
+    latestAggregateSeq = seqSum;
+    latestSnapshotMessage = uniqueIds.length === 1
+      ? (sampleMessage || "Running")
+      : `${activeCount}/${uniqueIds.length} active${sampleMessage ? ` — ${sampleMessage}` : ""}`;
     return ready;
   };
 
   // Step 1: initial predicate check
   const first = await evaluateReady();
-  if (first.length > 0 || opts.timeoutMs <= 0) return first;
+  if (first.length > 0 || opts.timeoutMs <= 0 || opts.signal?.aborted) return first;
 
   return new Promise<string[]>((resolve) => {
-    const deadline = Date.now() + opts.timeoutMs;
+    const startMs = Date.now();
+    const deadline = startMs + opts.timeoutMs;
+    const totalSec = Math.max(1, Math.round(opts.timeoutMs / 1000));
+    const progressIntervalMs = Math.max(500, opts.progressIntervalMs ?? 15_000);
+    let lastProgressEmitMs = startMs;
+    let lastEmittedSeq = latestAggregateSeq;
     let done = false;
     let checking = false;
     let recheckQueued = false;
+    let allWatched = true;
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
     const unsubs: Array<() => void> = [];
+
+    const onAbort = () => { finish([]); };
+
+    const emitProgressIfDue = (force = false) => {
+      if (!opts.onProgress || done) return;
+      const now = Date.now();
+      const seqAdvanced = latestAggregateSeq !== lastEmittedSeq && (now - lastProgressEmitMs >= 500);
+      const keepaliveDue = now - lastProgressEmitMs >= progressIntervalMs;
+      if (!force && !seqAdvanced && !keepaliveDue) return;
+      lastProgressEmitMs = now;
+      lastEmittedSeq = latestAggregateSeq;
+      const elapsedSec = Math.min(totalSec, Math.max(0, Math.round((now - startMs) / 1000)));
+      const msg = `[${elapsedSec}s/${totalSec}s] ${latestSnapshotMessage}`.slice(0, 240);
+      try { opts.onProgress({ elapsedSec, totalSec, message: msg }); } catch {}
+    };
 
     const finish = (ids: string[]) => {
       if (done) return;
       done = true;
+      opts.signal?.removeEventListener("abort", onAbort);
       for (const u of unsubs) u();
       if (fallbackTimer) clearTimeout(fallbackTimer);
       resolve(ids);
@@ -830,19 +940,23 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
       if (fallbackTimer) clearTimeout(fallbackTimer);
       const remaining = deadline - Date.now();
       if (remaining <= 0) { finish([]); return; }
-      fallbackTimer = setTimeout(triggerCheck, Math.min(1000, Math.max(100, remaining)));
+      const baseStep = allWatched ? 3000 : 1000;
+      const step = opts.onProgress ? Math.min(baseStep, progressIntervalMs) : baseStep;
+      fallbackTimer = setTimeout(triggerCheck, Math.min(step, Math.max(100, remaining)));
       fallbackTimer.unref?.();
     };
 
     const triggerCheck = () => {
       if (done) return;
+      if (opts.signal?.aborted) { finish([]); return; }
       if (checking) { recheckQueued = true; return; }
       checking = true;
       evaluateReady().then((ready) => {
         checking = false;
         if (done) return;
         if (ready.length > 0) { finish(ready); return; }
-        if (Date.now() >= deadline) { finish([]); return; }
+        if (Date.now() >= deadline || opts.signal?.aborted) { finish([]); return; }
+        emitProgressIfDue(false);
         if (recheckQueued) { recheckQueued = false; triggerCheck(); return; }
         scheduleFallback();
       }).catch(() => {
@@ -851,10 +965,19 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
       });
     };
 
+    if (opts.signal) {
+      if (opts.signal.aborted) { finish([]); return; }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     // Step 2: subscribe to shared directory watchers
     for (const rid of uniqueIds) {
       if (runDirExists(rid)) {
-        unsubs.push(subscribeRunDir(getRunDir(rid), triggerCheck));
+        const sub = subscribeRunDir(getRunDir(rid), triggerCheck);
+        unsubs.push(sub.unsub);
+        if (!sub.watching) allWatched = false;
+      } else {
+        allWatched = false;
       }
     }
 
@@ -864,12 +987,25 @@ export async function waitForRuns(opts: WaitRunsOptions): Promise<string[]> {
 }
 
 // ── Single-Run Poll (v2 compat, powered by shared multiplexer) ───
-export async function pollForCompletion(runDir: string, timeoutMs: number, _intervalMs = 250): Promise<unknown | null> {
+export async function pollForCompletion(
+  runDir: string,
+  timeoutMs: number,
+  _intervalMs = 250,
+  opts?: { signal?: AbortSignal; onProgress?: (update: WaitProgressUpdate) => void; progressIntervalMs?: number },
+): Promise<unknown | null> {
   const existing = readReviewPacket(runDir);
   if (existing) return existing;
   const meta = readRunMeta(runDir);
   if (!meta?.runId) return null;
-  await waitForRuns({ runIds: [meta.runId], timeoutMs, waitFor: "terminal", wakeOnAttention: false });
+  await waitForRuns({
+    runIds: [meta.runId],
+    timeoutMs,
+    waitFor: "terminal",
+    wakeOnAttention: false,
+    signal: opts?.signal,
+    onProgress: opts?.onProgress,
+    progressIntervalMs: opts?.progressIntervalMs,
+  });
   const rec = await reconcileRunAsync(runDir);
   return rec.review;
 }
