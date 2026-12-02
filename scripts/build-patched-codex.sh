@@ -20,6 +20,8 @@ INSTALL_BIN="${INSTALL_DIR}/codex"
 export PATH="${HOME}/.cargo/bin:${PATH}"
 # Avoid libgit2 SecureTransport failures fetching googlesource.com submodules on macOS.
 export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
+# Binaries are stripped right after linking; skip emitting gigabytes of DWARF debug tables.
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-0}"
 
 if ! command -v cargo >/dev/null 2>&1; then
   echo "error: cargo not found. Install rustup first: https://rustup.rs" >&2
@@ -45,7 +47,7 @@ git -C "${BUILD_ROOT}" apply "${PATCH_FILE}"
 
 (
   cd "${BUILD_ROOT}/codex-rs"
-  cargo test -p codex-sandboxing --lib seatbelt
+  cargo test --release -p codex-sandboxing --lib seatbelt
   cargo build --release -p codex-cli -p codex-exec-server-cli --bin codex --bin codex-exec-server
 )
 
