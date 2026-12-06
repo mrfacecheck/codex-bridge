@@ -10,8 +10,14 @@ fi
 
 ARCH="$(uname -m)"
 case "${ARCH}" in
-  arm64) TARGET="darwin-arm64" ;;
-  x86_64) TARGET="darwin-x86_64" ;;
+  arm64)
+    TARGET="darwin-arm64"
+    RUST_TARGET="aarch64-apple-darwin"
+    ;;
+  x86_64)
+    TARGET="darwin-x86_64"
+    RUST_TARGET="x86_64-apple-darwin"
+    ;;
   *)
     echo "error: unsupported macOS architecture: ${ARCH}" >&2
     exit 1
@@ -99,6 +105,15 @@ for bin in codex codex-exec-server; do
   xattr -d com.apple.quarantine "${p}" 2>/dev/null || true
 done
 
+if [[ -e "${STAGE}/extract/codex-code-mode-host" ]]; then
+  if [[ -L "${STAGE}/extract/codex-code-mode-host" || ! -f "${STAGE}/extract/codex-code-mode-host" ]]; then
+    echo "error: archive entry 'codex-code-mode-host' must be a regular file (symlinks rejected)" >&2
+    exit 1
+  fi
+  chmod 0755 "${STAGE}/extract/codex-code-mode-host"
+  xattr -d com.apple.quarantine "${STAGE}/extract/codex-code-mode-host" 2>/dev/null || true
+fi
+
 # Pre-install live XNU Seatbelt verification (fail-closed before modifying INSTALL_DIR)
 STAGED_BIN="${STAGE}/extract/codex"
 VERSION_OUT="$("${STAGED_BIN}" --version)"
@@ -132,13 +147,40 @@ for bin in codex codex-exec-server; do
   mv -f "${tmp}" "${INSTALL_DIR}/${bin}"
 done
 
-# Preserve sibling codex-code-mode-host when installed standalone locally
-OFFICIAL_CMH="${HOME}/.codex/packages/standalone/current/bin/codex-code-mode-host"
-if [[ -x "${OFFICIAL_CMH}" ]]; then
+# Provision version-matched sibling codex-code-mode-host (never copy a mismatched version!)
+if [[ -f "${STAGE}/extract/codex-code-mode-host" ]]; then
   tmp="${INSTALL_DIR}/codex-code-mode-host.tmp.$$"
-  cp "${OFFICIAL_CMH}" "${tmp}"
+  cp "${STAGE}/extract/codex-code-mode-host" "${tmp}"
   chmod 0755 "${tmp}"
   mv -f "${tmp}" "${INSTALL_DIR}/codex-code-mode-host"
+else
+  OFFICIAL_STANDALONE_DIR="${HOME}/.codex/packages/standalone/current/bin"
+  OFFICIAL_CMH="${OFFICIAL_STANDALONE_DIR}/codex-code-mode-host"
+  STANDALONE_VER_OUT=""
+  if [[ -x "${OFFICIAL_STANDALONE_DIR}/codex" ]]; then
+    STANDALONE_VER_OUT="$("${OFFICIAL_STANDALONE_DIR}/codex" --version 2>/dev/null || true)"
+  fi
+  if [[ -x "${OFFICIAL_CMH}" && "${STANDALONE_VER_OUT}" == "${VERSION_OUT}" ]]; then
+    tmp="${INSTALL_DIR}/codex-code-mode-host.tmp.$$"
+    cp "${OFFICIAL_CMH}" "${tmp}"
+    chmod 0755 "${tmp}"
+    mv -f "${tmp}" "${INSTALL_DIR}/codex-code-mode-host"
+  elif [[ "${BASE_URL}" == https://* ]]; then
+    CMH_ASSET="codex-code-mode-host-${RUST_TARGET}.tar.gz"
+    CMH_URL="https://github.com/openai/codex/releases/download/rust-${VER}/${CMH_ASSET}"
+    if curl -fsSL --retry 3 --retry-delay 2 -o "${STAGE}/${CMH_ASSET}" "${CMH_URL}" 2>/dev/null; then
+      tar -xzf "${STAGE}/${CMH_ASSET}" -C "${STAGE}"
+      CMH_BIN="${STAGE}/codex-code-mode-host-${RUST_TARGET}"
+      if [[ -f "${CMH_BIN}" && ! -L "${CMH_BIN}" ]]; then
+        chmod 0755 "${CMH_BIN}"
+        xattr -d com.apple.quarantine "${CMH_BIN}" 2>/dev/null || true
+        tmp="${INSTALL_DIR}/codex-code-mode-host.tmp.$$"
+        cp "${CMH_BIN}" "${tmp}"
+        chmod 0755 "${tmp}"
+        mv -f "${tmp}" "${INSTALL_DIR}/codex-code-mode-host"
+      fi
+    fi
+  fi
 fi
 
 echo "Installed bridge-private codex suite (${VERSION_OUT}) into: ${INSTALL_DIR}"

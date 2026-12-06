@@ -24,6 +24,7 @@ import {
   writeReviewPacket, updateProjectPointer, isCancelRequested,
 } from "./progress.js";
 import { createJsonlReducer } from "./events.js";
+import { probeCodexCapabilities } from "./grants.js";
 
 process.umask(0o077);
 
@@ -167,7 +168,8 @@ async function main() {
       outputSchemaPath = path.join(runDir, "output-schema.json");
       try { writeFileSync(outputSchemaPath, meta.outputSchema, { mode: 0o600 }); } catch { outputSchemaPath = undefined; }
     }
-    const ca = buildCodexArgs(runCwd, sandbox, model, fmp, gitRepo, allowNonGit, resumeSessionId, meta.effort, outputSchemaPath);
+    const noDaemon = probeCodexCapabilities().noDaemonSupported;
+    const ca = buildCodexArgs(runCwd, sandbox, model, fmp, gitRepo, allowNonGit, resumeSessionId, meta.effort, outputSchemaPath, noDaemon);
 
     const result = await runCodexWorker({
       runId, ownerNonce, args: ca, cwd: runCwd, wallTimeout, idleTimeout, idleAttentionSeconds,
@@ -373,14 +375,19 @@ function runPrepareStep(
   });
 }
 
-function buildCodexArgs(runCwd: string, sandbox: string, model: string | undefined, fmp: string, gitRepo: boolean, allowNonGit: boolean, resumeSessionId?: string, effort?: string, outputSchemaPath?: string): string[] {
+function buildCodexArgs(
+  runCwd: string, sandbox: string, model: string | undefined, fmp: string,
+  gitRepo: boolean, allowNonGit: boolean, resumeSessionId?: string,
+  effort?: string, outputSchemaPath?: string, noDaemon = false,
+): string[] {
+  const prefix = noDaemon ? ["--no-daemon"] : [];
   const ca = resumeSessionId
-    ? ["exec", "resume", resumeSessionId, "--json", "-c", 'approval_policy="never"', "-o", fmp]
-    : ["exec", "--json", "--color", "never", "-C", runCwd, "-s", sandbox, "-c", 'approval_policy="never"', "-o", fmp];
+    ? [...prefix, "exec", "resume", resumeSessionId, "--json", "-c", 'approval_policy="never"', "-o", fmp]
+    : [...prefix, "exec", "--json", "--color", "never", "-C", runCwd, "-s", sandbox, "-c", 'approval_policy="never"', "-o", fmp];
   if (!gitRepo && allowNonGit) ca.push("--skip-git-repo-check");
   if (model) ca.push("-m", model);
   if (effort) ca.push("-c", `model_reasoning_effort="${effort}"`);
-  if (!resumeSessionId && outputSchemaPath) ca.push("--output-schema", outputSchemaPath);
+  if (outputSchemaPath) ca.push("--output-schema", outputSchemaPath);
   ca.push("-");
   return ca;
 }

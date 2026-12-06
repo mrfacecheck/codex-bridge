@@ -91,7 +91,7 @@ codex_sessions apply
 | 工具 | 用途与核心参数 |
 | --- | --- |
 | `codex_exec` | 启动任务。参数：`task`、`cwd`、`sandbox`、`isolation`（`inplace`\|`worktree`，对写任务与 `read-only` 审计均创建独立快照）、`base`（ref 或 `working_tree`）、`deps`（`auto`\|`none`）、`prepare`、`idempotency_key`、`idle_attention_seconds`（默认 `900`）、`idle_timeout`（默认 `null`）、`timeout`（默认 `null`）、`execution_mode`、`wait_budget_seconds`、`return_view`（`full`\|`summary`）、`model`、`effort`、`acceptance`、`non_goals`、`output_schema`、`grants_mcp` |
-| `codex_resume` | 按 `session_id` 续跑同一会话（继承快照工作区、`evidence.git`、已解析的 `model` 与 `effort`、预算与影子 `CODEX_HOME`）。参数：`session_id`、`task`、`idempotency_key`、`model`、`effort`、`idle_attention_seconds`、`idle_timeout`、`timeout`、`acceptance`、`non_goals`、`return_view` |
+| `codex_resume` | 按 `session_id` 续跑同一会话（继承快照工作区、`evidence.git`、已解析的 `model` 与 `effort`、预算与影子 `CODEX_HOME`）。参数：`session_id`、`task`、`idempotency_key`、`model`、`effort`、`idle_attention_seconds`、`idle_timeout`、`timeout`、`acceptance`、`non_goals`、`output_schema`、`return_view` |
 | `codex_sessions` | 编排与诊断。动作：`list`、`get`、`stop`、`doctor`、`apply`、`cleanup`、`gc`。`get` 参数：`run_id` 或 `run_ids[]`、`cursor`、`view`（`status`\|`summary`\|`diff`\|`output`\|`review`）、`wait_seconds`（事件驱动长轮询时间片，推荐 `90s`；原生推送 MCP `notifications/progress` 保活）、`wait_for`（`terminal`\|`progress`）、`since_seq`、`max_chars`。`apply` 参数：`run_id`、`dry_run`、`cleanup`、`scope`（`auto`\|`worktree`\|`run`）、`allow_partial`、`idempotency_key`。`gc` 参数：`max_age_hours` |
 
 ## 仓库结构

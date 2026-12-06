@@ -653,6 +653,7 @@ test("e2e: codex_resume inherits session model when omitted instead of drifting 
 		const r2 = await b.call("codex_resume", {
 			session_id: r1.session_id,
 			task: "turn 2 without passing model",
+			output_schema: '{"type":"object","properties":{"ok":{"type":"boolean"}}}',
 			execution_mode: "auto",
 			wait_budget_seconds: 20,
 			return_view: "summary",
@@ -664,8 +665,10 @@ test("e2e: codex_resume inherits session model when omitted instead of drifting 
 		assert.equal(r2.effort_source, "session");
 
 		const recorded = JSON.parse(readFileSync(argvRecordPath, "utf8"));
+		assert.equal(recorded.argv[0], "--no-daemon", `CLI must isolate from shared daemon via --no-daemon: ${JSON.stringify(recorded.argv)}`);
 		const mIdx = recorded.argv.indexOf("-m");
 		assert.ok(mIdx >= 0 && recorded.argv[mIdx + 1] === "gpt-6.2-sol", `CLI must receive -m gpt-6.2-sol, got: ${JSON.stringify(recorded.argv)}`);
+		assert.ok(recorded.argv.includes("--output-schema"), `codex_resume must forward --output-schema: ${JSON.stringify(recorded.argv)}`);
 
 		await b.call("codex_sessions", { action: "cleanup", run_id: r2.run_id });
 	} finally {

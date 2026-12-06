@@ -11,13 +11,15 @@ const FORBIDDEN_NAME_RE = /(computer[-_]?use|cua[-_]?repl|node[-_]?repl|codex[-_
 const SECRET_VAR_RE = /(key|token|secret|passw|credential|auth|cookie|session)/i;
 const SAFE_NAME_RE = /^[A-Za-z0-9_-]+$/;
 export const SAFE_DEFAULT_KEYS = new Set([
-  "model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity", "service_tier", "model_provider",
+  "model", "model_reasoning_effort", "model_reasoning_summary", "model_verbosity",
+  "service_tier", "model_provider", "chatgpt_base_url", "openai_base_url",
 ]);
 
 export const SHADOW_DISABLED_FEATURES: readonly string[] = [
   "plugins", "remote_plugin", "plugin_discovery_prefetch", "plugin_sharing", "apps",
-  "browser_use", "browser_use_external", "browser_use_full_cdp_access", "in_app_browser",
-  "computer_use", "in_app_updates", "daemon_auto_start",
+  "browser_use", "browser_use_external", "browser_use_full_cdp_access", "browser_annotation_api",
+  "in_app_browser", "in_app_chat", "in_app_dictation", "in_app_local_automation", "in_app_updates", "in_app_voice",
+  "computer_use", "daemon_auto_start", "daemon_updates", "hooks", "skill_mcp_dependency_install", "tui_workspace",
 ];
 
 function realCodexHome(): string { return process.env.CODEX_HOME || path.join(homedir(), ".codex"); }
@@ -63,7 +65,7 @@ export function listMcpServers(codexHome?: string, cwd?: string): McpServerInfo[
 
 export interface CliCapabilityProbe {
   binary: string; binaryIdentity: string; version: string | null;
-  mcpListSupported: boolean; darwinExecDenyEnforced: boolean | null;
+  mcpListSupported: boolean; noDaemonSupported: boolean; darwinExecDenyEnforced: boolean | null;
 }
 
 const capabilityProbeCache = new Map<string, CliCapabilityProbe>();
@@ -92,8 +94,9 @@ export function probeCodexCapabilities(): CliCapabilityProbe {
   const version = ver.status === 0 ? ((ver.stdout || ver.stderr || "").trim() || null) : null;
   let mcpListSupported = false;
   try { listMcpServers(); mcpListSupported = true; } catch {}
+  const noDaemonSupported = spawnSync(CODEX_BINARY, ["--no-daemon", "exec", "--help"], { encoding: "utf8", env, timeout: 5_000 }).status === 0;
   const probe: CliCapabilityProbe = {
-    binary: CODEX_BINARY, binaryIdentity: identity, version, mcpListSupported,
+    binary: CODEX_BINARY, binaryIdentity: identity, version, mcpListSupported, noDaemonSupported,
     darwinExecDenyEnforced: probeDarwinExecDeny(CODEX_BINARY, env),
   };
   capabilityProbeCache.set(identity, probe);
@@ -255,7 +258,7 @@ export function resolveMcpHome(
   const auth = path.join(home, "auth.json"), authDest = path.join(codexHome, "auth.json");
   if (existsSync(auth) && !existsSync(authDest)) symlinkSync(auth, authDest);
 
-  const sections: string[] = [];
+  const sections: string[] = ["check_for_update_on_startup = false\ninclude_apps_instructions = false"];
   if (safeDefaults.topLevelLines.length) sections.push(safeDefaults.topLevelLines.join("\n"));
   if (safeDefaults.providerBlock) sections.push(safeDefaults.providerBlock);
   sections.push(`[features]\n${SHADOW_DISABLED_FEATURES.map((f) => `${f} = false`).join("\n")}`);

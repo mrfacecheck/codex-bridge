@@ -173,7 +173,11 @@ jobs:
               f.write("\n")
           PY
 
-          tar -czf "${REL_DIR}/${ASSET}" -C "${DIST_DIR}" codex codex-exec-server BUILD_INFO.json
+          TAR_ITEMS=(codex codex-exec-server BUILD_INFO.json)
+          if [[ -f "${DIST_DIR}/codex-code-mode-host" && ! -L "${DIST_DIR}/codex-code-mode-host" ]]; then
+            TAR_ITEMS+=(codex-code-mode-host)
+          fi
+          tar -czf "${REL_DIR}/${ASSET}" -C "${DIST_DIR}" "${TAR_ITEMS[@]}"
           (
             cd "${REL_DIR}"
             shasum -a 256 "${ASSET}" > SHA256SUMS.txt

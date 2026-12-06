@@ -33,7 +33,8 @@ function resolveControlPath() {
 	return CONTROL_PATH;
 }
 
-const args = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+const args = rawArgs[0] === "--no-daemon" ? rawArgs.slice(1) : rawArgs;
 const resolvedControl = resolveControlPath();
 const ctl = existsSync(resolvedControl) ? JSON.parse(readFileSync(resolvedControl, "utf8")) : {};
 const MODE = ctl.mode ?? process.env.STUB_CODEX_MODE ?? "success";
@@ -41,8 +42,13 @@ const DELAY = Number(ctl.delay_ms ?? 20);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ev = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 
+if (rawArgs.includes("--help")) {
+	console.log("stub codex help");
+	process.exit(0);
+}
+
 if (args.includes("--version")) {
-	console.log("codex-cli 0.166.0-stub");
+	console.log("codex-cli 0.174.0-stub");
 	process.exit(0);
 }
 
@@ -100,7 +106,7 @@ ev({ type: "turn.started" });
 await sleep(DELAY);
 
 if (ctl.record_argv_path) {
-	write(ctl.record_argv_path, JSON.stringify({ argv: args, cwd }) + "\n");
+	write(ctl.record_argv_path, JSON.stringify({ argv: rawArgs, cwd }) + "\n");
 }
 
 if (ctl.emit_reconnect_errors) {

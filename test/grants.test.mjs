@@ -211,8 +211,13 @@ test("resolveMcpHome writes [features] disabling plugins, remote_plugin, apps, b
   try {
     const out = grants.resolveMcpHome(grants.normalizeGrants({ mcp: [] }), "/tmp", runDir);
     const cfg = readFileSync(path.join(out.codexHome, "config.toml"), "utf8");
+    assert.match(cfg, /^check_for_update_on_startup = false$/m);
+    assert.match(cfg, /^include_apps_instructions = false$/m);
     assert.match(cfg, /^\[features\]$/m);
-    for (const key of ["plugins", "remote_plugin", "plugin_discovery_prefetch", "apps", "browser_use", "computer_use", "daemon_auto_start"]) {
+    for (const key of [
+      "plugins", "remote_plugin", "plugin_discovery_prefetch", "apps", "browser_use", "browser_annotation_api",
+      "computer_use", "daemon_auto_start", "daemon_updates", "hooks", "skill_mcp_dependency_install", "tui_workspace",
+    ]) {
       assert.match(cfg, new RegExp(`^${key} = false$`, "m"), `expected ${key} = false in shadow config.toml`);
     }
   } finally {

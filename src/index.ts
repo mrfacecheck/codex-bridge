@@ -707,12 +707,13 @@ server.tool("codex_resume", "Resume an existing Codex session for follow-up fixe
   project_brief: z.boolean().optional().default(true).describe("Prepend compact auto-detected project context."),
   acceptance: z.string().optional().describe("Optional acceptance criteria appended to the follow-up prompt."),
   non_goals: z.string().optional().describe("Optional out-of-scope constraints appended to the follow-up prompt."),
+  output_schema: z.string().optional().describe("Optional JSON Schema string enforced via Codex --output-schema."),
   return_view: RV.optional().default("full").describe("Response shape if the resumed run completes within wait_budget_seconds: full (default) or summary."),
 }, async (args, extra) => {
   const rpcEntryMs = Date.now();
   const {
     session_id, task, cwd: cwdArg, max_diff_chars, allow_non_git, allow_large_untracked_snapshot,
-    danger_ack, execution_mode, wait_budget_seconds, project_brief, acceptance, non_goals, return_view, idempotency_key,
+    danger_ack, execution_mode, wait_budget_seconds, project_brief, acceptance, non_goals, output_schema, return_view, idempotency_key,
   } = args;
 
   const ex = lookupDurableSession(session_id);
@@ -819,7 +820,7 @@ server.tool("codex_resume", "Resume an existing Codex session for follow-up fixe
     originTree: ws?.originTree ?? parentMeta?.originTree ?? null,
     ephemeralTopDirs: ws?.ephemeralTopDirs ?? parentMeta?.ephemeralTopDirs,
     depsMode: ws?.depsMode ?? parentMeta?.depsMode, depsStatus: ws?.depsStatus ?? parentMeta?.depsStatus,
-    effort: effectiveEffort, mcpHome, grants: parentMeta?.grants ?? { mcp: [] },
+    effort: effectiveEffort, outputSchema: output_schema, mcpHome, grants: parentMeta?.grants ?? { mcp: [] },
     ...resolveCodexRunConfig(effectiveModel, effectiveEffort, {
       modelInherited: !args.model && Boolean(inheritedModel),
       effortInherited: !args.effort && Boolean(inheritedEffort),
@@ -869,6 +870,7 @@ server.tool("codex_sessions", "List, inspect, wait on (single or multi-run wait-
       bridge_version: PKG_VERSION, codex_binary: CODEX_BINARY,
       ...(CODEX_BINARY_REALPATH && CODEX_BINARY_REALPATH !== CODEX_BINARY ? { codex_binary_realpath: CODEX_BINARY_REALPATH } : {}),
       darwin_exec_deny_enforced: cliProbe.darwinExecDenyEnforced,
+      no_daemon_supported: cliProbe.noDaemonSupported,
       codex_version: cmdOk(CODEX_BINARY, ["--version"], { env: codexEnv, timeout: 10_000 }),
       codex_auth: cmdOk(CODEX_BINARY, ["login", "status"], { env: codexEnv, timeout: 10_000 }),
       cli_probe: cliProbe, git_version: cmdOk("git", ["--version"], { env: gitEnv, timeout: 10_000 }),

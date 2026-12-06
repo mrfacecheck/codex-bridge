@@ -1,5 +1,19 @@
 # Changelog
 
+## v3.3.1
+
+Codex CLI `0.174.0` runtime alignment, version-matched `codex-code-mode-host` provisioning, shared-daemon isolation (`--no-daemon`), shadow `[features]` privilege hardening, and `codex_resume` `output_schema` parity.
+
+### Fixed & Hardened
+- **Version-Matched `codex-code-mode-host` Provisioning (`scripts/install-patched-codex.sh`, `scripts/build-patched-codex.sh`, `.github/workflows/build-patched-codex.yml`)**:
+  - Stopped blindly copying `~/.codex/packages/standalone/current/bin/codex-code-mode-host` when its CLI version differs from the installed `codex` binary (fixes `0.166.0` vs `0.174.0` Code Mode transport mismatch after `code_mode_host_grpc` removal).
+  - Bundles and SHA-256-verifies the exact version-matched `codex-code-mode-host` from upstream `openai/codex` `rust-v*` releases.
+- **Codex `0.174.0` Shadow Home & Shared-Daemon Isolation (`src/grants.ts`, `src/worker.ts`, `src/index.ts`)**:
+  - Probes `--no-daemon` support once per binary identity (`doctor.no_daemon_supported`) and passes `--no-daemon` before `exec` so sandboxed workers never attach to an external shared `app-server` daemon.
+  - Hardens shadow `config.toml` with `check_for_update_on_startup = false`, `include_apps_instructions = false`, and disables new `0.174.0` default-enabled surfaces (`skill_mcp_dependency_install`, `hooks`, `daemon_updates`, `browser_annotation_api`, `in_app_chat/dictation/local_automation/voice`, `tui_workspace`) while preserving custom gateway `chatgpt_base_url` / `openai_base_url`.
+- **`codex_resume` Structured Output Parity (`src/index.ts`, `src/worker.ts`)**:
+  - Exposed `output_schema` on `codex_resume` matching `codex exec resume --output-schema` support in Codex `0.174.0`.
+
 ## v3.3.0
 
 Linearizable 3-way `apply` & atomic `link(2)` leases, ~80× faster raw-index `evidence.git` capture, isomorphic causal JSONL stream reducer (`live === replay`), safe zero-copy single-package `node_modules` mounting, honest `read-only` snapshot worktrees, full session `model`/`effort` inheritance, `90s` universal long-poll quantum, legacy v1/v2 code removal, and 6 fixed-seed deterministic property test suites.

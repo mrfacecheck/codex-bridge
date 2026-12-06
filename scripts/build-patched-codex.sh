@@ -67,14 +67,62 @@ for bin in codex codex-exec-server; do
   mv -f "${tmp}" "${INSTALL_DIR}/${bin}"
 done
 
-# Copy version-matched sibling codex-code-mode-host (does not link codex-sandboxing;
-# links OpenAI's prebuilt rusty_v8 artifact) from the installed standalone package if present.
-OFFICIAL_CMH="${HOME}/.codex/packages/standalone/current/bin/codex-code-mode-host"
-if [[ -x "${OFFICIAL_CMH}" ]]; then
+# Provision version-matched sibling codex-code-mode-host (links OpenAI's prebuilt rusty_v8 artifact).
+# Never copy an unverified stale binary from standalone/current if its CLI version differs!
+BUILT_VER_OUT="$("${INSTALL_BIN}" --version)"
+OFFICIAL_STANDALONE_DIR="${HOME}/.codex/packages/standalone/current/bin"
+OFFICIAL_CMH="${OFFICIAL_STANDALONE_DIR}/codex-code-mode-host"
+STANDALONE_VER_OUT=""
+if [[ -x "${OFFICIAL_STANDALONE_DIR}/codex" ]]; then
+  STANDALONE_VER_OUT="$("${OFFICIAL_STANDALONE_DIR}/codex" --version 2>/dev/null || true)"
+fi
+
+if [[ -x "${OFFICIAL_CMH}" && "${STANDALONE_VER_OUT}" == "${BUILT_VER_OUT}" ]]; then
   tmp="${INSTALL_DIR}/codex-code-mode-host.tmp.$$"
   cp "${OFFICIAL_CMH}" "${tmp}"
   chmod 0755 "${tmp}"
   mv -f "${tmp}" "${INSTALL_DIR}/codex-code-mode-host"
+else
+  case "$(uname -m)" in
+    arm64) RUST_TARGET="aarch64-apple-darwin" ;;
+    x86_64) RUST_TARGET="x86_64-apple-darwin" ;;
+    *) RUST_TARGET="" ;;
+  esac
+  if [[ -n "${RUST_TARGET}" ]]; then
+    CMH_ASSET="codex-code-mode-host-${RUST_TARGET}.tar.gz"
+    CMH_URL="https://github.com/openai/codex/releases/download/${TAG}/${CMH_ASSET}"
+    CMH_STAGE="$(mktemp -d)"
+    if curl -fsSL --retry 3 --retry-delay 2 -o "${CMH_STAGE}/${CMH_ASSET}" "${CMH_URL}"; then
+      EXPECTED_DIGEST="$(curl -fsSL "https://api.github.com/repos/openai/codex/releases/tags/${TAG}" 2>/dev/null | python3 -c '
+import json, os, sys
+name = sys.argv[1]
+data = json.load(sys.stdin)
+for a in data.get("assets", []):
+    if a.get("name") == name:
+        d = str(a.get("digest", ""))
+        if d.startswith("sha256:"):
+            print(d.split(":", 1)[1])
+        break
+' "${CMH_ASSET}" 2>/dev/null || true)"
+      if [[ -n "${EXPECTED_DIGEST}" ]]; then
+        ACTUAL_DIGEST="$(shasum -a 256 "${CMH_STAGE}/${CMH_ASSET}" | awk '{print $1}')"
+        if [[ "${ACTUAL_DIGEST}" != "${EXPECTED_DIGEST}" ]]; then
+          rm -rf "${CMH_STAGE}"
+          echo "error: SHA-256 mismatch for upstream ${CMH_ASSET}" >&2
+          exit 1
+        fi
+      fi
+      tar -xzf "${CMH_STAGE}/${CMH_ASSET}" -C "${CMH_STAGE}"
+      CMH_BIN="${CMH_STAGE}/codex-code-mode-host-${RUST_TARGET}"
+      if [[ -f "${CMH_BIN}" && ! -L "${CMH_BIN}" ]]; then
+        tmp="${INSTALL_DIR}/codex-code-mode-host.tmp.$$"
+        cp "${CMH_BIN}" "${tmp}"
+        chmod 0755 "${tmp}"
+        mv -f "${tmp}" "${INSTALL_DIR}/codex-code-mode-host"
+      fi
+    fi
+    rm -rf "${CMH_STAGE}"
+  fi
 fi
 
 # Live XNU Seatbelt kernel enforcement smoke test (matches src/grants.ts::probeDarwinExecDeny)
