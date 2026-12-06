@@ -8,7 +8,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-TAG="${1:-rust-v0.166.0}"
+TAG="${1:-rust-v0.174.0}"
 VER="${TAG#rust-}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PATCH_FILE="${PATCH_FILE:-${REPO_ROOT}/patches/codex-rs-${VER}-darwin-deny-exec.patch}"

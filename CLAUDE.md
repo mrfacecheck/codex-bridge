@@ -28,7 +28,7 @@ src/
 bin/
 └── codex-bridge.mjs  Entrypoint (prefers compiled dist/, falls back to tsx for dev)
 patches/
-└── codex-rs-v0.166.0-darwin-deny-exec.patch  Minimal Seatbelt process-exec deny patch
+└── codex-rs-v0.174.0-darwin-deny-exec.patch  Minimal Seatbelt process-exec deny patch
 scripts/
 ├── install-patched-codex.sh  Fail-closed prebuilt installer (SHA-256 + live Seatbelt probe)
 └── build-patched-codex.sh    Reproducible builder for ~/.codex-bridge/bin/ private codex suite

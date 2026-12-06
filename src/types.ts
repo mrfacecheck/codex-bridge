@@ -100,7 +100,7 @@ export interface StartedRecord {
 
 export interface LeaseRecord {
   resourceKey: string; resourcePath: string; runId: string; ownerNonce: string;
-  bootId: string; workerPid: number; holderKind?: LeaseHolderKind; codexPid?: number; createdAt: string;
+  bootId: string; workerPid: number; holderKind?: LeaseHolderKind; holderCommand?: string; codexPid?: number; createdAt: string;
 }
 
 export interface SessionRecord {

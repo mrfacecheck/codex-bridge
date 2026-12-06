@@ -1,0 +1,267 @@
+diff --git a/codex-rs/sandboxing/src/seatbelt.rs b/codex-rs/sandboxing/src/seatbelt.rs
+index 51553d1..1dfd92e 100644
+--- a/codex-rs/sandboxing/src/seatbelt.rs
++++ b/codex-rs/sandboxing/src/seatbelt.rs
+@@ -104,6 +104,101 @@ impl std::fmt::Display for SeatbeltPreparationError {
+ /// already has root access.
+ pub const MACOS_PATH_TO_SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
+ 
++/// Optional colon-delimited list of absolute paths or `.app` bundles whose
++/// execution (`process-exec`) is denied inside macOS Seatbelt before `execve`
++/// enters target user-space code.
++pub const CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV_VAR: &str = "CODEX_BRIDGE_DENY_EXEC_SUBPATHS";
++const SEATBELT_ALLOW_PROCESS_EXEC_LINE: &str = "(allow process-exec)";
++
++fn deny_exec_subpaths_from_env() -> Vec<PathBuf> {
++    let Some(raw) = std::env::var_os(CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV_VAR) else {
++        return Vec::new();
++    };
++    if raw.is_empty() {
++        return Vec::new();
++    }
++    std::env::split_paths(&raw)
++        .filter(|path| !path.as_os_str().is_empty())
++        .collect()
++}
++
++fn build_deny_exec_policy(
++    raw_paths: &[PathBuf],
++) -> Result<(String, Option<String>, Vec<(String, PathBuf)>), SeatbeltPreparationError> {
++    let mut normalized_paths = BTreeSet::new();
++    for raw_path in raw_paths {
++        if !raw_path.is_absolute() || raw_path == Path::new("/") {
++            warn!(
++                "ignoring invalid {CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV_VAR} entry: {}",
++                raw_path.display()
++            );
++            continue;
++        }
++        let Ok(abs) = AbsolutePathBuf::from_absolute_path(raw_path) else {
++            warn!(
++                "ignoring unnormalizable {CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV_VAR} entry: {}",
++                raw_path.display()
++            );
++            continue;
++        };
++        let logical = normalize_top_level_alias_for_sandbox(abs.clone()).unwrap_or(abs);
++        if logical.as_path() == Path::new("/") {
++            continue;
++        }
++        if let Some(resolved) = normalize_path_for_sandbox(logical.as_path())
++            && resolved.as_path() != Path::new("/")
++        {
++            normalized_paths.insert(resolved.into_path_buf());
++        }
++        normalized_paths.insert(logical.into_path_buf());
++    }
++
++    if normalized_paths.is_empty() {
++        return Ok((MACOS_SEATBELT_BASE_POLICY.to_string(), None, Vec::new()));
++    }
++
++    if !MACOS_SEATBELT_BASE_POLICY.contains(SEATBELT_ALLOW_PROCESS_EXEC_LINE) {
++        return Err(SeatbeltPreparationError::FileSystem(format!(
++            "cannot apply {CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV_VAR}: base Seatbelt policy missing `{SEATBELT_ALLOW_PROCESS_EXEC_LINE}`"
++        )));
++    }
++
++    let params: Vec<(String, PathBuf)> = normalized_paths
++        .into_iter()
++        .enumerate()
++        .map(|(index, path)| (format!("DENY_EXEC_{index}"), path))
++        .collect();
++
++    let require_not_clauses = params
++        .iter()
++        .flat_map(|(key, _)| {
++            [
++                format!("(require-not (literal (param \"{key}\")))"),
++                format!("(require-not (subpath (param \"{key}\")))"),
++            ]
++        })
++        .collect::<Vec<_>>()
++        .join("\n    ");
++    let narrowed_allow_exec =
++        format!("(allow process-exec\n  (require-all\n    {require_not_clauses}))");
++    let base_policy =
++        MACOS_SEATBELT_BASE_POLICY.replace(SEATBELT_ALLOW_PROCESS_EXEC_LINE, &narrowed_allow_exec);
++
++    let deny_clauses = params
++        .iter()
++        .flat_map(|(key, _)| {
++            [
++                format!("(literal (param \"{key}\"))"),
++                format!("(subpath (param \"{key}\"))"),
++            ]
++        })
++        .collect::<Vec<_>>()
++        .join("\n  ");
++    let trailing_deny = format!("(deny process-exec\n  {deny_clauses})");
++
++    Ok((base_policy, Some(trailing_deny), params))
++}
++
+ #[derive(Debug, Default)]
+ struct ProxyPolicyInputs {
+     ports: Vec<u16>,
+@@ -773,6 +868,21 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
+     args: CreateSeatbeltCommandArgsParams<'_>,
+     profile: MacosSeatbeltProfile,
+     allowed_symlinked_codex_home: Option<&AbsolutePathBuf>,
++) -> Result<Vec<String>, SeatbeltPreparationError> {
++    let deny_exec_subpaths = deny_exec_subpaths_from_env();
++    create_seatbelt_command_args_with_profile_and_deny_exec(
++        args,
++        profile,
++        allowed_symlinked_codex_home,
++        &deny_exec_subpaths,
++    )
++}
++
++fn create_seatbelt_command_args_with_profile_and_deny_exec(
++    args: CreateSeatbeltCommandArgsParams<'_>,
++    profile: MacosSeatbeltProfile,
++    allowed_symlinked_codex_home: Option<&AbsolutePathBuf>,
++    deny_exec_subpaths: &[PathBuf],
+ ) -> Result<Vec<String>, SeatbeltPreparationError> {
+     let CreateSeatbeltCommandArgsParams {
+         command,
+@@ -930,10 +1040,12 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
+     let network_policy =
+         dynamic_network_policy_for_network(network_sandbox_policy, enforce_managed_network, &proxy);
+ 
++    let (base_policy, deny_exec_policy, deny_exec_params) =
++        build_deny_exec_policy(deny_exec_subpaths)?;
+     let deny_read_policy =
+         build_seatbelt_unreadable_glob_policy(&resolved_filesystem_permissions.unreadable_globs);
+     let mut policy_sections = vec![
+-        MACOS_SEATBELT_BASE_POLICY.to_string(),
++        base_policy,
+         file_read_policy,
+         file_write_policy,
+         network_policy,
+@@ -981,6 +1093,9 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
+             libc::TIOCSTI
+         ));
+     }
++    if let Some(deny_exec_policy) = deny_exec_policy {
++        policy_sections.push(deny_exec_policy);
++    }
+     let full_policy = policy_sections.join("\n");
+ 
+     let dir_params = [
+@@ -988,6 +1103,7 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
+         file_write_dir_params,
+         protected_ancestor_params,
+         unix_socket_dir_params(&proxy),
++        deny_exec_params,
+     ]
+     .concat();
+ 
+diff --git a/codex-rs/sandboxing/src/seatbelt_tests.rs b/codex-rs/sandboxing/src/seatbelt_tests.rs
+index 062bc47..dc9fbe7 100644
+--- a/codex-rs/sandboxing/src/seatbelt_tests.rs
++++ b/codex-rs/sandboxing/src/seatbelt_tests.rs
+@@ -3023,6 +3023,102 @@ fn create_seatbelt_args_for_cwd_as_git_repo() {
+     assert_eq!(args[command_index + 1..], shell_command);
+ }
+ 
++#[test]
++fn build_deny_exec_policy_narrows_allow_and_appends_deny_for_multiple_paths() {
++    let (base, trailing, params) = super::build_deny_exec_policy(&[
++        PathBuf::from("/Applications/Google Chrome.app"),
++        PathBuf::from("/bin/echo"),
++        PathBuf::from("/"),
++        PathBuf::from("relative/ignored"),
++    ])
++    .expect("build deny exec policy");
++
++    assert!(
++        !base.contains("\n(allow process-exec)\n"),
++        "unconditional allow process-exec must be replaced:\n{base}"
++    );
++    assert!(base.contains("(allow process-exec\n  (require-all"));
++    assert!(base.contains("(require-not (subpath (param \"DENY_EXEC_0\")))"));
++    assert!(base.contains("(require-not (subpath (param \"DENY_EXEC_1\")))"));
++    let trailing = trailing.expect("trailing deny policy");
++    assert!(trailing.contains("(deny process-exec"));
++    assert!(trailing.contains("(subpath (param \"DENY_EXEC_0\"))"));
++    assert!(trailing.contains("(subpath (param \"DENY_EXEC_1\"))"));
++    assert_eq!(params.len(), 2);
++}
++
++#[cfg(target_os = "macos")]
++#[test]
++fn seatbelt_denies_process_exec_for_configured_subpaths_at_kernel_boundary() {
++    let tmp = TempDir::new().expect("tempdir");
++    let fs_policy = FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
++        &SandboxPolicy::new_read_only_policy(),
++        tmp.path(),
++    );
++    let denied = vec![
++        PathBuf::from("/Applications/Google Chrome.app"),
++        PathBuf::from("/bin/echo"),
++    ];
++    let denied_args = super::create_seatbelt_command_args_with_profile_and_deny_exec(
++        CreateSeatbeltCommandArgsParams {
++            command: vec!["/bin/echo".to_string(), "should-not-run".to_string()],
++            file_system_sandbox_policy: &fs_policy,
++            network_sandbox_policy: NetworkSandboxPolicy::Restricted,
++            sandbox_policy_cwd: tmp.path(),
++            enforce_managed_network: false,
++            managed_network: None,
++            extra_allow_unix_sockets: &[],
++        },
++        super::MacosSeatbeltProfile::Process,
++        /*allowed_symlinked_codex_home*/ None,
++        &denied,
++    )
++    .expect("create seatbelt args with deny_exec");
++
++    let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
++        .args(denied_args)
++        .current_dir(tmp.path())
++        .output()
++        .expect("run sandbox-exec for denied /bin/echo");
++    let stderr = String::from_utf8_lossy(&output.stderr);
++    if stderr.contains("sandbox-exec: sandbox_apply: Operation not permitted") {
++        return;
++    }
++    assert!(
++        !output.status.success(),
++        "denied binary /bin/echo unexpectedly succeeded: {output:?}"
++    );
++    assert!(
++        stderr.contains("Operation not permitted"),
++        "expected EPERM from kernel Seatbelt, got: {stderr}"
++    );
++
++    let allowed_args = super::create_seatbelt_command_args_with_profile_and_deny_exec(
++        CreateSeatbeltCommandArgsParams {
++            command: vec!["/usr/bin/true".to_string()],
++            file_system_sandbox_policy: &fs_policy,
++            network_sandbox_policy: NetworkSandboxPolicy::Restricted,
++            sandbox_policy_cwd: tmp.path(),
++            enforce_managed_network: false,
++            managed_network: None,
++            extra_allow_unix_sockets: &[],
++        },
++        super::MacosSeatbeltProfile::Process,
++        /*allowed_symlinked_codex_home*/ None,
++        &denied,
++    )
++    .expect("create seatbelt args for allowed binary");
++    let ok_output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
++        .args(allowed_args)
++        .current_dir(tmp.path())
++        .output()
++        .expect("run sandbox-exec for /usr/bin/true");
++    assert!(
++        ok_output.status.success(),
++        "allowed binary /usr/bin/true unexpectedly failed: {ok_output:?}"
++    );
++}
++
+ struct PopulatedTmp {
+     /// Path containing protected metadata subfolders.
+     /// For the purposes of this test, we consider this a "vulnerable" root

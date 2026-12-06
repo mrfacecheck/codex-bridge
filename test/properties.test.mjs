@@ -445,15 +445,23 @@ test("property [0x1A110005]: raw-index evidence preserves exact CRLF/filter byte
 	execFileSync("git", ["reflog", "expire", "--expire=now", "--all"], { cwd: parent, stdio: "ignore" });
 	execFileSync("git", ["gc", "--prune=now", "--quiet"], { cwd: parent, stdio: "ignore" });
 
-	// Both evidence.git AND ws.srcDir/.git must remain 100% intact and contain exact CRLF raw bytes!
-	const statusOut = execFileSync("git", ["status", "--porcelain"], { cwd: ws.srcDir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+	// Both evidence.git AND ws.srcDir/.git must remain 100% intact and contain exact CRLF + raw non-LFS bytes!
+	const cleanGitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+	const statusOut = execFileSync("git", ["-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "status", "--porcelain"], {
+		cwd: ws.srcDir,
+		encoding: "utf8",
+		env: cleanGitEnv,
+		stdio: ["ignore", "pipe", "ignore"],
+	});
 	assert.equal(statusOut.trim(), "", "snapshot git index must be clean without duplicate add -A");
 	const lsRes = evidence.gitBare(ws.evidenceGitDir, ["ls-tree", "-r", ws.originTree]);
 	assert.equal(lsRes.status, 0);
 	const crlfMatch = lsRes.stdout.match(/([0-9a-f]{40})\tcrlf\.txt/);
-	assert.ok(crlfMatch, "crlf.txt present in origin_tree");
-	const blobs = evidence.readBlobsBatch(ws.evidenceGitDir, [crlfMatch[1]]);
+	const rawMatch = lsRes.stdout.match(/([0-9a-f]{40})\traw\.dat/);
+	assert.ok(crlfMatch && rawMatch, "crlf.txt and raw.dat present in origin_tree");
+	const blobs = evidence.readBlobsBatch(ws.evidenceGitDir, [crlfMatch[1], rawMatch[1]]);
 	assert.equal(blobs.get(crlfMatch[1]).toString("utf8"), "alpha\r\nbeta\r\n$Id$\r\n", "raw CRLF + $Id$ bytes preserved verbatim");
+	assert.deepEqual(blobs.get(rawMatch[1]), Buffer.from([0x00, 0x0d, 0x0a, 0xff, 0x42]), "raw binary bytes preserved without git-lfs pointer conversion");
 
 	// Warm capture timing + file<->directory swap + .gitignore tampering
 	const tWarm0 = performance.now();

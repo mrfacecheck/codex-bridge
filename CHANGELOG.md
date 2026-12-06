@@ -28,7 +28,7 @@ Linearizable 3-way `apply` & atomic `link(2)` leases, ~80× faster raw-index `ev
   - Snapshot `src/.git` borrows objects read-only from its own sibling `evidence.git/objects` via `read-tree + commit-tree`, eliminating the duplicate full-repo `git add -A` hash/compression pass.
   - Added `readBlobsBatch` (`git cat-file --batch`) to batch blob reads during materialization and sensitive alias checks.
   - Added safe `deps: "auto"` single-package `node_modules` mounting with real writable `.vite`/`.cache` subdirectories inside `src/` (Seatbelt-safe, excluded from `evidence.git`, and automatically skipped for monorepos with internal workspace symlinks or explicit `prepare`).
-  - Set universal recommended long-poll quantum to `90s` with whole-RPC deadline accounting and compact in-flight batch items, and removed legacy v1/v2 `/tmp` write locks, `snapshotWorktreeTree`, `collectDiff`, and `WT_DIR` patch-apply fallbacks.
+  - Set universal recommended long-poll quantum to `90s` with whole-RPC deadline accounting and compact in-flight batch items, ported the macOS XNU Seatbelt `deny process-exec` patch to upstream `openai/codex` `rust-v0.174.0` ([`patches/codex-rs-v0.174.0-darwin-deny-exec.patch`](./patches/codex-rs-v0.174.0-darwin-deny-exec.patch)), and removed legacy v1/v2 `/tmp` write locks, `snapshotWorktreeTree`, `collectDiff`, in-memory shadow session caches, and `WT_DIR` patch-apply fallbacks.
 
 ### Added Tests
 - Added [`test/properties.test.mjs`](./test/properties.test.mjs) with 6 fixed-seed deterministic property-based & counterexample suites (`0x1A110001`–`0x1A110006`) plus 4 end-to-end MCP regression tests (`106` total passing tests).

@@ -157,9 +157,11 @@ export function commandMatchesWorker(cmd: string, runId?: string): boolean {
     && (!runId || cmd.includes(runId));
 }
 
-export function commandMatchesServer(cmd: string): boolean {
-  return Boolean(cmd) && (cmd.includes("codex-bridge") || cmd.includes("index.js") || cmd.includes("index.ts")
-    || (cmd.includes("node") && cmd.includes("--test")));
+export function commandMatchesServer(cmd: string, holderCommand?: string): boolean {
+  if (!cmd) return false;
+  return cmd.includes("codex-bridge") || cmd.includes("index.js") || cmd.includes("index.ts")
+    || (cmd.includes("node") && cmd.includes("--test"))
+    || Boolean(holderCommand && cmd.includes(holderCommand));
 }
 
 export function commandMatchesCodex(cmd: string, runId?: string): boolean {
@@ -291,7 +293,10 @@ export function readLease(key: string): LeaseRecord | null { return readJson<Lea
 
 export function inspectLeaseLivenessSync(lease: LeaseRecord | null): Liveness {
   if (!lease) return "gone";
-  if (lease.holderKind === "server") return probePidLivenessSync(lease.workerPid, lease.bootId, commandMatchesServer);
+  if (lease.workerPid === process.pid && lease.bootId === currentBootId()) return "alive";
+  if (lease.holderKind === "server") {
+    return probePidLivenessSync(lease.workerPid, lease.bootId, (c) => commandMatchesServer(c, lease.holderCommand));
+  }
   const workerState = probePidLivenessSync(lease.workerPid, lease.bootId, (c) => commandMatchesWorker(c, lease.runId));
   if (workerState === "alive") return "alive";
   const codexState = lease.codexPid
@@ -306,9 +311,10 @@ export function acquireLease(resourcePath: string, runId: string, ownerNonce: st
   ensureDir(LOCKS_DIR);
   const key = resourceKey(resourcePath);
   const fp = leaseFilePath(key);
+  const holderCommand = path.basename(process.argv[1] || process.execPath);
   const rec: LeaseRecord = {
     resourceKey: key, resourcePath, runId, ownerNonce, bootId: currentBootId(),
-    workerPid: process.pid, holderKind, createdAt: new Date().toISOString(),
+    workerPid: process.pid, holderKind, holderCommand, createdAt: new Date().toISOString(),
   };
 
   for (let attempt = 0; attempt < 4; attempt++) {

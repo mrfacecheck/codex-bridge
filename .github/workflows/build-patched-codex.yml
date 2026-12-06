@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       codex_tag:
-        description: "Upstream openai/codex git tag (e.g. rust-v0.166.0)"
+        description: "Upstream openai/codex git tag (e.g. rust-v0.174.0)"
         required: true
-        default: "rust-v0.166.0"
+        default: "rust-v0.174.0"
         type: string
       release_tag:
-        description: "GitHub Release tag (e.g. codex-v0.166.0)"
+        description: "GitHub Release tag (e.g. codex-v0.174.0)"
         required: true
-        default: "codex-v0.166.0"
+        default: "codex-v0.174.0"
         type: string
       publish_release:
         description: "Publish tarball & SHA256SUMS.txt to GitHub Release"
@@ -260,6 +260,7 @@ jobs:
               "${REL_DIR}/${ASSET}" \
               "${REL_DIR}/SHA256SUMS.txt" \
               --target "${GITHUB_SHA}" \
+              --latest=false \
               --title "Patched Codex ${CODEX_TAG} (macOS Seatbelt deny-exec)" \
               --notes-file "${NOTES_FILE}"
           fi

@@ -19,7 +19,7 @@ case "${ARCH}" in
 esac
 
 REPO="${CODEX_BRIDGE_REPO:-mrfacecheck/codex-bridge}"
-RELEASE_TAG="${1:-codex-v0.166.0}"
+RELEASE_TAG="${1:-latest}"
 BRIDGE_HOME="${CODEX_BRIDGE_HOME:-${HOME}/.codex-bridge}"
 INSTALL_DIR="${INSTALL_DIR:-${BRIDGE_HOME}/bin}"
 
