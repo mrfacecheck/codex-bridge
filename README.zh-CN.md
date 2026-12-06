@@ -4,16 +4,16 @@
 
 不是 Codex 包装器。不是聊天桥接。不是只读审查插件。不是多 agent 终端。
 
-`codex-bridge` v3.2 是一个**基于单次运行作用域的 MCP 执行与证据内核**：Codex 在独立快照仓库中执行，上层 MCP 智能体（Antigravity、Claude Code、Cursor 等）负责规划与审查，每一次交接都锚定在旁路 Git 树证据与可恢复 3-way 合并之上。
+`codex-bridge` v3.3 是一个**基于单次运行作用域的 MCP 执行与证据内核**：Codex 在独立快照仓库中执行，上层 MCP 智能体（Antigravity、Claude Code、Cursor、OpenCode 等）负责规划与审查，每一次交接都锚定在自包含原始字节索引 `evidence.git` 与基于提交收据投影的 3-way 合并之上。
 
 ```
 MCP 客户端 (Antigravity / Claude Code / Cursor)
-   ──[MCP stdio]──▶ codex-bridge v3.2 ──▶ Codex CLI（或桥接私有内核补丁版）
+   ──[MCP stdio]──▶ codex-bridge v3.3 ──▶ Codex CLI（或桥接私有内核补丁版）
                          │
-                         ├─ 独立快照仓库 + 旁路 evidence.git 证据库
-                         ├─ 私有 3-way merge-tree 与崩溃可恢复落盘
-                         ├─ 零 MCP 影子 CODEX_HOME（fail-closed 白名单）
-                         ├─ 抗休眠提醒时钟 + 多 worker wait-any 复用
+                         ├─ 独立快照仓库 + 自有 raw-index evidence.git（热态取证提速 ~80x）
+                         ├─ 收据投影单调前沿 3-way merge-tree 与线性一致 apply
+                         ├─ 零 MCP 影子 CODEX_HOME + 单包 node_modules 安全零拷贝挂载
+                         ├─ 同构因果 JSONL 事件归约器 + 90s 长轮询时间片 wait-any
                          └─ macOS Seatbelt 内核级浏览器 exec-deny 防线
 ```
 
@@ -90,20 +90,22 @@ codex_sessions apply
 
 | 工具 | 用途与核心参数 |
 | --- | --- |
-| `codex_exec` | 启动任务。参数：`task`、`cwd`、`sandbox`、`isolation`（`inplace`\|`worktree`）、`base`（ref 或 `working_tree`）、`prepare`、`idempotency_key`、`idle_attention_seconds`（默认 `900`）、`idle_timeout`（默认 `null`）、`timeout`（默认 `null`）、`execution_mode`、`wait_budget_seconds`、`return_view`（`full`\|`summary`）、`model`、`effort`、`acceptance`、`non_goals`、`output_schema`、`grants_mcp` |
-| `codex_resume` | 按 `session_id` 续跑同一会话（继承快照工作区、`evidence.git`、`effort`、预算与影子 `CODEX_HOME`）。参数：`session_id`、`task`、`idempotency_key`、`effort`、`idle_attention_seconds`、`idle_timeout`、`timeout`、`acceptance`、`non_goals`、`return_view` |
-| `codex_sessions` | 编排与诊断。动作：`list`、`get`、`stop`、`doctor`、`apply`、`cleanup`、`gc`。`get` 参数：`run_id` 或 `run_ids[]`、`cursor`、`view`（`status`\|`summary`\|`diff`\|`output`\|`review`）、`wait_seconds`（`0..3600`，原生推送 MCP `notifications/progress` 保活）、`wait_for`（`terminal`\|`progress`）、`since_seq`、`max_chars`。`apply` 参数：`run_id`、`dry_run`、`cleanup`、`scope`（`auto`\|`worktree`\|`run`）、`allow_partial`、`idempotency_key`。`gc` 参数：`max_age_hours` |
+| `codex_exec` | 启动任务。参数：`task`、`cwd`、`sandbox`、`isolation`（`inplace`\|`worktree`，对写任务与 `read-only` 审计均创建独立快照）、`base`（ref 或 `working_tree`）、`deps`（`auto`\|`none`）、`prepare`、`idempotency_key`、`idle_attention_seconds`（默认 `900`）、`idle_timeout`（默认 `null`）、`timeout`（默认 `null`）、`execution_mode`、`wait_budget_seconds`、`return_view`（`full`\|`summary`）、`model`、`effort`、`acceptance`、`non_goals`、`output_schema`、`grants_mcp` |
+| `codex_resume` | 按 `session_id` 续跑同一会话（继承快照工作区、`evidence.git`、已解析的 `model` 与 `effort`、预算与影子 `CODEX_HOME`）。参数：`session_id`、`task`、`idempotency_key`、`model`、`effort`、`idle_attention_seconds`、`idle_timeout`、`timeout`、`acceptance`、`non_goals`、`return_view` |
+| `codex_sessions` | 编排与诊断。动作：`list`、`get`、`stop`、`doctor`、`apply`、`cleanup`、`gc`。`get` 参数：`run_id` 或 `run_ids[]`、`cursor`、`view`（`status`\|`summary`\|`diff`\|`output`\|`review`）、`wait_seconds`（事件驱动长轮询时间片，推荐 `90s`；原生推送 MCP `notifications/progress` 保活）、`wait_for`（`terminal`\|`progress`）、`since_seq`、`max_chars`。`apply` 参数：`run_id`、`dry_run`、`cleanup`、`scope`（`auto`\|`worktree`\|`run`）、`allow_partial`、`idempotency_key`。`gc` 参数：`max_age_hours` |
 
 ## 仓库结构
 
 ```
 src/
-├── index.ts        MCP server、协议级 instructions、渐进视图、wait-any 与 3-way apply
-├── worker.ts       独立 worker：租约 → prepare → 快照 → Codex → 封存 → review packet
-├── evidence.ts     Codex 探测、快照仓库、evidence.git、3-way merge-tree、代理与禁执行环境
+├── index.ts        MCP server、协议级 instructions、渐进视图、wait-any 与整次 RPC 预算管理
+├── worker.ts       独立 worker：租约 → prepare → 原始字节快照 → Codex → 封存 → review packet
+├── events.ts       单一因果 JSONL 流切分与归约器（实时流 === 崩溃全量回放）
+├── evidence.ts     Codex 探测、自有 raw-index evidence.git、快照仓库、安全 node_modules 挂载、批量读对象
+├── apply.ts        私有 3-way merge-tree、ObservedPath 崩溃恢复、COMMITTED 收据单调前沿投影
 ├── grants.ts       影子 CODEX_HOME（默认零 MCP、macOS 规则、二进制能力与内核探针）
-├── state.ts        幂等与墓碑、owner-nonce 租约、ApplyIntent、抗休眠时钟、会话根 GC
-├── progress.ts     持久化状态（~/.codex-bridge/）、原子写、增量进度事件
+├── state.ts        link(2) 零窗口原子排他锁与幂等、墓碑、抗休眠时钟、会话根 GC
+├── progress.ts     持久化状态（~/.codex-bridge/）、流式全量日志打捞、共享 fs.watch 复用器
 ├── types.ts        共享类型、Schema 与常量
 └── statusline.ts   终端状态栏（仅 CLI 模式）
 bin/

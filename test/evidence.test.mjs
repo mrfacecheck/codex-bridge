@@ -5,15 +5,16 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync, statSync, realpathSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import {
-	resolveCodexBinary, buildSafeEnv, buildCodexEnv, buildDarwinDenyExecSubpaths, CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV,
-	buildGitEnv, cmdOk, normalizeCwd, isGitRepo, resolveExecContext, lockKey, pidAlive,
-	readLock, writeAtomic, lockAlive, acquireWriteLock, checkWriteLockConflict,
-	getWorktreeStatus, getUntrackedStats,
-} from "../dist/evidence.js";
-
 const dirs = [];
 const tmp = (p = "cb-ev-") => { const d = realpathSync(mkdtempSync(join(tmpdir(), p))); dirs.push(d); return d; };
+process.env.CODEX_BRIDGE_HOME = tmp("cb-ev-bh-");
+
+const {
+	resolveCodexBinary, buildSafeEnv, buildCodexEnv, buildDarwinDenyExecSubpaths, CODEX_BRIDGE_DENY_EXEC_SUBPATHS_ENV,
+	buildGitEnv, cmdOk, normalizeCwd, isGitRepo, resolveExecContext,
+	getWorktreeStatus, getUntrackedStats, initEvidenceStore, captureTreeIntoEvidence, readBlobsBatch, observeTargetPath,
+} = await import("../dist/evidence.js");
+const { acquireLease, checkLeaseConflictSync, resourceKey, LOCKS_DIR, readLease } = await import("../dist/state.js");
 const g = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 function makeRepo() {
 	const d = tmp("cb-ev-repo-");
@@ -64,58 +65,55 @@ test("isGitRepo / resolveExecContext on non-repo vs repo", () => {
 	assert.equal(ctx.gitRoot, repo);
 });
 
-test("lockKey is deterministic 24-hex and path-sensitive", () => {
-	const a = lockKey("/a/b");
+test("resourceKey is deterministic 24-hex and path-sensitive", () => {
+	const a = resourceKey("/a/b");
 	assert.match(a, /^[0-9a-f]{24}$/);
-	assert.equal(lockKey("/a/b"), a);
-	assert.notEqual(lockKey("/a/c"), a);
+	assert.equal(resourceKey("/a/b"), a);
+	assert.notEqual(resourceKey("/a/c"), a);
 });
 
-test("pidAlive / lockAlive basics", () => {
-	assert.equal(pidAlive(process.pid), true);
-	assert.equal(pidAlive(2 ** 22 + 12345), false);
-	assert.equal(lockAlive(undefined), false);
-	assert.equal(lockAlive({ bridgePid: 2 ** 22 + 12345, runId: "r", cwd: "/x", createdAt: "" }), false);
+test("unified acquireLease supports worker and server holders, attachCodexPid, and stale reclaim", () => {
+	const cwd = tmp();
+	const key = resourceKey(cwd);
+	const lp = join(LOCKS_DIR, `${key}.json`);
+	const lk = acquireLease(cwd, "apply-run-A", "nonce-1", "server");
+	assert.equal(readLease(key).holderKind, "server");
+	assert.equal(readLease(key).workerPid, process.pid);
+	assert.equal(checkLeaseConflictSync(cwd).conflict, true, "server-held apply lease must be recognized as alive");
+	lk.attachCodexPid(4242);
+	assert.equal(readLease(key).codexPid, 4242);
+	lk.release();
+	assert.equal(existsSync(lp), false);
+
+	// Stale dead PID lease is reclaimed cleanly
+	mkdirSync(LOCKS_DIR, { recursive: true });
+	writeFileSync(lp, JSON.stringify({
+		resourceKey: key, resourcePath: cwd, runId: "dead-run", ownerNonce: "n0",
+		bootId: "old-boot", workerPid: 2 ** 22 + 12345, holderKind: "worker", createdAt: "",
+	}));
+	assert.equal(checkLeaseConflictSync(cwd).conflict, false);
+	assert.equal(existsSync(lp), false, "dead lease reclaimed");
 });
 
-test("writeAtomic writes 0600 JSON without leftover tmp; readLock tolerates garbage", () => {
+test("observeTargetPath distinguishes missing from symlink/directory and readBlobsBatch reads raw bytes", () => {
 	const d = tmp();
-	const fp = join(d, "lock.json");
-	writeAtomic(fp, { runId: "r1", n: 2 });
-	assert.deepEqual(readLock(fp), { runId: "r1", n: 2 });
-	assert.equal(statSync(fp).mode & 0o777, 0o600);
-	assert.equal(existsSync(`${fp}.${process.pid}.tmp`), false);
-	writeFileSync(fp, "{not json");
-	assert.equal(readLock(fp), undefined);
-	assert.equal(readLock(join(d, "missing")), undefined);
-});
+	const evDir = join(d, "evidence.git");
+	initEvidenceStore(evDir);
+	const src = join(d, "src");
+	mkdirSync(src, { recursive: true });
+	writeFileSync(join(src, "a.txt"), "hello\r\nworld\n");
+	writeFileSync(join(src, "b.bin"), Buffer.from([0, 1, 2, 255, 10]));
+	captureTreeIntoEvidence(src, evDir, "refs/codex-bridge/test");
 
-test("acquireWriteLock creates lock in tmpdir, attachChildPid, release removes it", () => {
-	const cwd = tmp();
-	const lk = acquireWriteLock(cwd, "run-A");
-	assert.equal(lk.lockPath, join(tmpdir(), `codex-bridge-write-${lockKey(cwd)}.lock`));
-	assert.equal(lk.runId, "run-A");
-	const p = readLock(lk.lockPath);
-	assert.equal(p.bridgePid, process.pid);
-	assert.equal(p.cwd, cwd);
-	lk.attachChildPid(4242);
-	assert.equal(readLock(lk.lockPath).childPid, 4242);
-	lk.release();
-	assert.equal(existsSync(lk.lockPath), false);
-});
-
-test("stale lock (dead pids) is reclaimed by checkWriteLockConflict and acquireWriteLock", () => {
-	const cwd = tmp();
-	const lp = join(tmpdir(), `codex-bridge-write-${lockKey(cwd)}.lock`);
-	const dead = { bridgePid: 2 ** 22 + 12345, runId: "old", cwd, createdAt: "" };
-	writeFileSync(lp, JSON.stringify(dead));
-	assert.equal(checkWriteLockConflict(cwd), undefined);
-	assert.equal(existsSync(lp), false, "stale lock removed");
-	assert.equal(checkWriteLockConflict(cwd), undefined, "no lock -> no conflict");
-	writeFileSync(lp, JSON.stringify(dead));
-	const lk = acquireWriteLock(cwd, "new");
-	assert.equal(readLock(lp).runId, "new");
-	lk.release();
+	assert.equal(observeTargetPath(join(src, "missing.txt")).kind, "missing");
+	assert.equal(observeTargetPath(src).kind, "non_regular");
+	const obsA = observeTargetPath(join(src, "a.txt"));
+	const obsB = observeTargetPath(join(src, "b.bin"));
+	assert.equal(obsA.kind, "file");
+	assert.equal(obsB.kind, "file");
+	const batch = readBlobsBatch(evDir, [obsA.blob, obsB.blob]);
+	assert.equal(batch.get(obsA.blob).toString("utf8"), "hello\r\nworld\n");
+	assert.deepEqual([...batch.get(obsB.blob)], [0, 1, 2, 255, 10]);
 });
 
 test("getWorktreeStatus parses porcelain -z incl. untracked, modified, rename", () => {

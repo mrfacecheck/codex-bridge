@@ -1,5 +1,38 @@
 # Changelog
 
+## v3.3.0
+
+Linearizable 3-way `apply` & atomic `link(2)` leases, ~80× faster raw-index `evidence.git` capture, isomorphic causal JSONL stream reducer (`live === replay`), safe zero-copy single-package `node_modules` mounting, honest `read-only` snapshot worktrees, full session `model`/`effort` inheritance, `90s` universal long-poll quantum, legacy v1/v2 code removal, and 6 fixed-seed deterministic property test suites.
+
+### Fixed
+- **Linearizable `apply` Leases, Idempotency & Monotonic Receipt-Projected Frontiers (`src/state.ts`, `src/apply.ts`)**:
+  - Added `holderKind: "worker" | "server"` on `LeaseRecord` so live MCP server `apply` leases are never misclassified as dead and stolen by concurrent processes.
+  - Replaced two-step `open("wx") + write` in `acquireLease` and `claimIdempotency` with `publishJsonExclusive` (`write + fsync(tmp) → link(tmp, fp) → unlink(tmp)`), eliminating the 0-byte torn lock/idempotency creation window.
+  - Bound `apply` `idempotency_key` claims to a single stable `operationId` and verified `ApplyIntent` state (`COMMITTED` vs `PREPARED` recovery vs pre-prepare crash vs `tombstone`), preventing premature `applied: true` responses before commit.
+  - Projected cumulative workspace frontiers directly from `COMMITTED` `ApplyIntent` receipts with monotonic `workspaceSeq`: `scope="run"` cherry-picks skipping an unapplied earlier turn no longer advance the cumulative frontier (preventing permanent loss of skipped turns), zero-entry no-op applies record `COMMITTED` frontier receipts, and superseded older turns are rejected under cumulative scope.
+  - Replaced `FileObjectRef | null` target probing with `ObservedPath` so symlinks or directories at a deletion target halt recovery instead of matching `expected = null`.
+- **Isomorphic Causal JSONL Stream Reducer & Full-Byte Crash Replay (`src/events.ts`, `src/worker.ts`, `src/progress.ts`)**:
+  - Unified live direct-FD tailing and crash salvage onto a single pure causal reducer (`createJsonlReducer`).
+  - Intra-turn top-level `{"type": "error"}` notices (e.g. Codex CLI transient `Reconnecting... 1/5` warnings dropped without `will_retry`) closed by `turn.completed` + `exit 0` now promote to `events.recovered_errors` instead of poisoning `status: "completed"` or blocking `apply`.
+  - Fixed late-cancel race where a `cancel.json` written after natural completion could overwrite `completed` into `cancelled`.
+  - Replaced lossy `>16 MiB` head+tail splice in `replayCodexStdoutLog` with bounded `256 KiB` full-file streaming replay.
+- **Complete Session Invocation Inheritance & Process-Group Hygiene (`src/index.ts`, `src/worker.ts`, `src/state.ts`)**:
+  - `SessionRecord` now persists resolved `model` and `effort`, and `codex_resume` inherits both when omitted instead of drifting to `~/.codex/config.toml` defaults.
+  - Surfaced sanitized `codex.stderr.log` tails on `no_response` attention and failed `resume` attachment, reported active in-flight commands on `idle_silence`, and reaped lingering helper descendants (`-codexPid`) after recording CLI exit status.
+- **Honest `read-only` Snapshot Isolation (`src/index.ts`)**:
+  - `sandbox: "read-only"` with `isolation: "worktree"` now creates a true point-in-time snapshot repository instead of silently running `inplace` on a concurrently mutating parent checkout.
+
+### Changed & Optimized
+- **~80× Faster Warm Raw-Index Evidence & Single-Pass Snapshots (`src/evidence.ts`, `src/apply.ts`)**:
+  - `evidence.git` now maintains a self-contained object closure (zero alternates to `parentGitRoot`, immune to parent `git gc`) and a persistent per-source raw index governed by `$GIT_DIR/info/attributes` (`* -text -filter -ident -working-tree-encoding`).
+  - Snapshot `src/.git` borrows objects read-only from its own sibling `evidence.git/objects` via `read-tree + commit-tree`, eliminating the duplicate full-repo `git add -A` hash/compression pass.
+  - Added `readBlobsBatch` (`git cat-file --batch`) to batch blob reads during materialization and sensitive alias checks.
+  - Added safe `deps: "auto"` single-package `node_modules` mounting with real writable `.vite`/`.cache` subdirectories inside `src/` (Seatbelt-safe, excluded from `evidence.git`, and automatically skipped for monorepos with internal workspace symlinks or explicit `prepare`).
+  - Set universal recommended long-poll quantum to `90s` with whole-RPC deadline accounting and compact in-flight batch items, and removed legacy v1/v2 `/tmp` write locks, `snapshotWorktreeTree`, `collectDiff`, and `WT_DIR` patch-apply fallbacks.
+
+### Added Tests
+- Added [`test/properties.test.mjs`](./test/properties.test.mjs) with 6 fixed-seed deterministic property-based & counterexample suites (`0x1A110001`–`0x1A110006`) plus 4 end-to-end MCP regression tests (`106` total passing tests).
+
 ## v3.2.0
 
 Protocol-native MCP wait keepalive & cancellation, 80× leaner shadow `CODEX_HOME`, complete time-bounded session-rooted GC, honest `doctor` disk telemetry, macOS arm64 prebuilt release pipeline, and automated multi-OS CI.

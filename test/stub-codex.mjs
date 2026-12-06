@@ -99,6 +99,16 @@ if (MODE === "hang") {
 ev({ type: "turn.started" });
 await sleep(DELAY);
 
+if (ctl.record_argv_path) {
+	write(ctl.record_argv_path, JSON.stringify({ argv: args, cwd }) + "\n");
+}
+
+if (ctl.emit_reconnect_errors) {
+	ev({ type: "error", message: "Reconnecting... 1/5 (stream disconnected before completion: transport error)" });
+	await sleep(10);
+	ev({ type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: transport error)" });
+}
+
 if (MODE === "fail") {
 	ev({ type: "error", message: "stub requested failure" });
 	ev({ type: "turn.failed", error: { message: "stub requested failure" } });

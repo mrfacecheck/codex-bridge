@@ -4,16 +4,16 @@
 
 Not a Codex wrapper. Not a chat bridge. Not a review-only plugin. Not a multi-agent terminal.
 
-`codex-bridge` v3.2 is a **run-scoped MCP execution and evidence kernel**: Codex executes inside isolated snapshot repositories, your MCP agent (Antigravity, Claude Code, Cursor, etc.) plans and reviews, and every handoff is grounded in out-of-band Git tree evidence and recoverable 3-way merges.
+`codex-bridge` v3.3 is a **run-scoped MCP execution and evidence kernel**: Codex executes inside isolated snapshot repositories, your MCP agent (Antigravity, Claude Code, Cursor, OpenCode, etc.) plans and reviews, and every handoff is grounded in self-contained raw-index Git tree evidence and receipt-projected 3-way merges.
 
 ```
 MCP Client (Antigravity / Claude Code / Cursor)
-   ──[MCP stdio]──▶ codex-bridge v3.2 ──▶ Codex CLI (or private kernel-patched binary)
+   ──[MCP stdio]──▶ codex-bridge v3.3 ──▶ Codex CLI (or private kernel-patched binary)
                          │
-                         ├─ isolated snapshot repo + out-of-band evidence.git
-                         ├─ private 3-way merge-tree & crash-recoverable apply
-                         ├─ zero-MCP shadow CODEX_HOME (fail-closed grants)
-                         ├─ sleep-immune attention + multi-worker wait-any
+                         ├─ isolated snapshot repo + raw-index evidence.git (~80x warm capture)
+                         ├─ receipt-projected 3-way merge-tree & linearizable apply
+                         ├─ zero-MCP shadow CODEX_HOME + safe node_modules auto-mount
+                         ├─ isomorphic causal JSONL reducer + 90s wait-any quantum
                          └─ macOS Seatbelt kernel browser exec-deny boundary
 ```
 
@@ -90,20 +90,22 @@ On macOS, launching `/Applications/Google Chrome.app` (even `--headless`) or Pla
 
 | Tool | Purpose & key parameters |
 | --- | --- |
-| `codex_exec` | Start a run. Params: `task`, `cwd`, `sandbox`, `isolation` (`inplace`\|`worktree`), `base` (ref or `working_tree`), `prepare`, `idempotency_key`, `idle_attention_seconds` (default `900`), `idle_timeout` (default `null`), `timeout` (default `null`), `execution_mode`, `wait_budget_seconds`, `return_view` (`full`\|`summary`), `model`, `effort`, `acceptance`, `non_goals`, `output_schema`, `grants_mcp` |
-| `codex_resume` | Continue an existing session by `session_id` (inherits snapshot workspace, `evidence.git`, `effort`, budgets, and shadow `CODEX_HOME`). Params: `session_id`, `task`, `idempotency_key`, `effort`, `idle_attention_seconds`, `idle_timeout`, `timeout`, `acceptance`, `non_goals`, `return_view` |
-| `codex_sessions` | Orchestrate and inspect runs. Actions: `list`, `get`, `stop`, `doctor`, `apply`, `cleanup`, `gc`. `get` params: `run_id` or `run_ids[]`, `cursor`, `view` (`status`\|`summary`\|`diff`\|`output`\|`review`), `wait_seconds` (`0..3600`, streams MCP `notifications/progress` keepalives), `wait_for` (`terminal`\|`progress`), `since_seq`, `max_chars`. `apply` params: `run_id`, `dry_run`, `cleanup`, `scope` (`auto`\|`worktree`\|`run`), `allow_partial`, `idempotency_key`. `gc` params: `max_age_hours` |
+| `codex_exec` | Start a run. Params: `task`, `cwd`, `sandbox`, `isolation` (`inplace`\|`worktree`, honored for both write and `read-only`), `base` (ref or `working_tree`), `deps` (`auto`\|`none`), `prepare`, `idempotency_key`, `idle_attention_seconds` (default `900`), `idle_timeout` (default `null`), `timeout` (default `null`), `execution_mode`, `wait_budget_seconds`, `return_view` (`full`\|`summary`), `model`, `effort`, `acceptance`, `non_goals`, `output_schema`, `grants_mcp` |
+| `codex_resume` | Continue an existing session by `session_id` (inherits snapshot workspace, `evidence.git`, resolved `model` & `effort`, budgets, and shadow `CODEX_HOME`). Params: `session_id`, `task`, `idempotency_key`, `model`, `effort`, `idle_attention_seconds`, `idle_timeout`, `timeout`, `acceptance`, `non_goals`, `return_view` |
+| `codex_sessions` | Orchestrate and inspect runs. Actions: `list`, `get`, `stop`, `doctor`, `apply`, `cleanup`, `gc`. `get` params: `run_id` or `run_ids[]`, `cursor`, `view` (`status`\|`summary`\|`diff`\|`output`\|`review`), `wait_seconds` (long-poll quantum, recommended `90s`; streams MCP `notifications/progress` keepalives), `wait_for` (`terminal`\|`progress`), `since_seq`, `max_chars`. `apply` params: `run_id`, `dry_run`, `cleanup`, `scope` (`auto`\|`worktree`\|`run`), `allow_partial`, `idempotency_key`. `gc` params: `max_age_hours` |
 
 ## Repository structure
 
 ```
 src/
-├── index.ts        MCP server, protocol instructions, progressive views, wait-any, 3-way apply
-├── worker.ts       Detached worker: lease → prepare → snapshot → Codex → seal → review packet
-├── evidence.ts     Codex binary discovery, snapshot repos, evidence.git, 3-way merge-tree, proxy/deny env
+├── index.ts        MCP server, protocol instructions, progressive views, wait-any, whole-RPC budgets
+├── worker.ts       Detached worker: lease → prepare → raw snapshot → Codex → seal → review packet
+├── events.ts       Single causal JSONL stream framing & reducer (live stream === crash replay)
+├── evidence.ts     Codex discovery, raw-index evidence.git, snapshots, safe node_modules mount, batch blobs
+├── apply.ts        Private 3-way merge-tree, ObservedPath recovery, COMMITTED receipt frontier projection
 ├── grants.ts       Shadow CODEX_HOME (zero-MCP default, darwin rules, cached capability + kernel probe)
-├── state.ts        Idempotency, tombstones, owner-nonce leases, ApplyIntent, observer clock, session-rooted GC
-├── progress.ts     Durable run state (~/.codex-bridge/), atomic writes, incremental progress events
+├── state.ts        link(2) exclusive leases & idempotency, tombstones, observer clock, session-rooted GC
+├── progress.ts     Durable run state (~/.codex-bridge/), streaming log replay, fs.watch multiplexer
 ├── types.ts        Shared types, schemas, and constants
 └── statusline.ts   Terminal status bar (CLI mode only)
 bin/

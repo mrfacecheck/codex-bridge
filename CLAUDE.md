@@ -1,28 +1,28 @@
 # codex-bridge Maintainer & Agent Guide
 
-`codex-bridge` v3.2 is a run-scoped MCP execution and evidence kernel bridging MCP coding agents (Antigravity, Claude Code, Cursor) and OpenAI Codex CLI.
+`codex-bridge` v3.3 is a run-scoped MCP execution and evidence kernel bridging MCP coding agents (Antigravity, Claude Code, Cursor, OpenCode, custom MCP SDKs) and OpenAI Codex CLI.
 
 ## Core Invariants (Never Regress)
 
-1. **Out-of-band Git evidence**: Isolated runs (`isolation: "worktree"`) execute inside a standalone snapshot repository with an immutable `origin_tree` sealed into private `evidence.git`. Agent `git commit`, `git reset`, or `.gitignore` edits must never hide diff evidence.
-2. **Safe 3-way apply**: `codex_sessions(action="apply")` computes merges inside `evidence.git` via `git merge-tree --write-tree`, persists a `PREPARED → COMMITTED` `ApplyIntent`, preserves parent `.git/index`, tracks multi-turn watermarks, and rejects symlinks, gitlinks, escapes, and sensitive paths before touching parent files.
-3. **Attention-only default + honest liveness**: `timeout` and `idle_timeout` default to `null` (never silently auto-kill healthy turns). Observed active silence uses a sleep-immune clock (`idle_attention_seconds: 900`). Owner-nonce leases are never stolen by heartbeat timeout; uncertain writers report `liveness: "unknown"` until safe salvage.
-4. **Zero-MCP default surface**: Workers run inside a shadow `CODEX_HOME` exposing only explicitly granted MCP servers; repo-level `.codex/config.toml` MCP injections fail closed.
-5. **macOS Seatbelt browser boundary**: Never ask sandboxed macOS workers to run GUI `.app` browsers or Playwright/Puppeteer screenshots. `codex-bridge` layers:
-   - **P0**: `HOST_VISUAL_QA_REQUIRED` contract injected into macOS sandboxed tasks.
-   - **P1**: Bridge-private patched `codex` suite (`~/.codex-bridge/bin/`, installed via `scripts/install-patched-codex.sh` from GitHub Releases or built from source via `scripts/build-patched-codex.sh` + `patches/codex-rs-v0.166.0-darwin-deny-exec.patch`) enforcing XNU Seatbelt `deny process-exec` via `CODEX_BRIDGE_DENY_EXEC_SUBPATHS` and verified live by `doctor.darwin_exec_deny_enforced`.
-   - **P2**: Shadow `rules/darwin-no-browser.rules` + 1-shot `sandbox_gui_crash` attention in `src/worker.ts`.
+1. **Self-contained raw-index Git evidence**: Isolated runs (`isolation: "worktree"`, honored for both write and `read-only` runs) execute inside a standalone snapshot repository with an immutable `origin_tree` sealed into a self-contained `evidence.git` (zero alternates to parent repo; persistent raw-byte index with `info/attributes` `-text -filter -ident -working-tree-encoding`). Parent `git gc`, `.gitattributes` filters/CRLF, or agent `git commit`/`reset`/`.gitignore` edits must never corrupt or hide diff evidence.
+2. **Single-authority 3-way apply & monotonic frontier**: `codex_sessions(action="apply")` acquires a server-identity target lease via zero-0-byte-window `link(2)` publication, computes merges inside `evidence.git` via `git merge-tree --write-tree`, batches blob reads via `git cat-file --batch`, distinguishes `missing` from symlinks/directories via `ObservedPath`, projects cumulative source frontiers solely from `COMMITTED` `ApplyIntent` receipts, and leaves parent `.git/index` bit-for-bit untouched.
+3. **Isomorphic causal JSONL stream reducer**: `src/events.ts` is the sole parser for both live direct-FD tailing (`src/worker.ts`) and full-file streaming crash replay (`src/progress.ts`, arbitrary file sizes `>16 MiB`). Intra-turn transient `error` events closed by `turn.completed` + `exit 0` promote to `recovered_errors`, and late post-completion cancel files never rewrite `completed` into `cancelled`.
+4. **Safe external dependency mounting**: `deps: "auto"` mounts single-package `node_modules` with real writable `.vite`/`.cache` subdirectories inside the snapshot (excluded from `evidence.git`), while refusing monorepo workspace self-links and Python `.venv` to prevent split-brain resolution.
+5. **Full EffectiveInvocation inheritance & process-group hygiene**: `codex_resume` inherits the session's resolved `model` and `effort` unless explicitly overridden, surfaces sanitized `stderr` tails on attachment failure, and reaps detached helper descendants (`-codexPid`) after recording CLI exit status.
+6. **Zero-MCP default surface & macOS Seatbelt browser boundary**: Workers run inside a shadow `CODEX_HOME` exposing only explicitly granted MCP servers; sandboxed macOS workers enforce P0 contract + P1 XNU Seatbelt `deny process-exec` (`~/.codex-bridge/bin/codex`) + P2 shadow `rules/darwin-no-browser.rules`.
 
 ## Repository Layout
 
 ```
 src/
-├── index.ts        MCP server, protocol instructions, progressive views, wait-any, 3-way apply
-├── worker.ts       Detached worker: lease → prepare → snapshot → Codex → seal → review packet
-├── evidence.ts     Codex discovery, snapshot repos, evidence.git, 3-way merge-tree, proxy/deny env
+├── index.ts        MCP server, protocol instructions, progressive views, wait-any, whole-RPC budgets
+├── worker.ts       Detached worker: lease → prepare → raw snapshot → Codex → seal → review packet
+├── events.ts       Single causal JSONL stream framing & reducer (live stream === crash replay)
+├── evidence.ts     Codex discovery, raw-index evidence.git, snapshots, safe node_modules mount, batch blobs
+├── apply.ts        Private 3-way merge-tree, ObservedPath recovery, COMMITTED receipt frontier projection
 ├── grants.ts       Shadow CODEX_HOME, darwin rules, cached capability & kernel exec-deny probe
-├── state.ts        Idempotency/tombstones, owner-nonce leases, ApplyIntent, observer clock, GC
-├── progress.ts     Durable run state, atomic writes, incremental progress events
+├── state.ts        link(2) exclusive leases & idempotency, tombstones, observer clock, session-rooted GC
+├── progress.ts     Durable run state, streaming log replay, shared fs.watch wait-any multiplexer
 ├── types.ts        Shared types and constants
 └── statusline.ts   CLI terminal statusline
 bin/
@@ -32,9 +32,11 @@ patches/
 scripts/
 ├── install-patched-codex.sh  Fail-closed prebuilt installer (SHA-256 + live Seatbelt probe)
 └── build-patched-codex.sh    Reproducible builder for ~/.codex-bridge/bin/ private codex suite
-.github/workflows/
-└── build-patched-codex.yml   macOS arm64 release pipeline (workflow_dispatch / codex-v* tags)
-test/               Deterministic unit, bridge, grants, worker, script, and chaos tests
+test/
+├── properties.test.mjs       6 fixed-seed deterministic property-based & counterexample suites + E2E regressions
+├── chaos.test.mjs            Kernel chaos & security invariant matrix
+├── bridge.test.mjs           MCP stdio protocol regression suite
+└── *.test.mjs                Module unit suites (evidence, grants, progress, statusline, worker, scripts)
 SKILL.md            Operational agent playbook
 ```
 
@@ -42,7 +44,7 @@ SKILL.md            Operational agent playbook
 
 ```bash
 pnpm build                         # Compile TypeScript to dist/
-pnpm test                          # Run full deterministic + chaos test suite
+pnpm test                          # Run full deterministic, chaos, and seeded property test suite
 pnpm exec tsc --noEmit             # Type-check without emitting
 ./scripts/install-patched-codex.sh # macOS arm64: install prebuilt kernel-patched codex (~5s)
 ./scripts/build-patched-codex.sh   # macOS: build/update bridge-private kernel-patched codex from source
@@ -51,6 +53,5 @@ pnpm exec tsc --noEmit             # Type-check without emitting
 ## Release & Commit Hygiene
 
 - Use Conventional Commits (`feat(...)`, `fix(...)`, `docs(...)`, `chore(...)`).
-- Never commit personal hostnames, SSH keys, local paths, or test scratch files (e.g. `OUT.txt`).
+- Never commit personal hostnames, SSH keys, local paths, or test scratch files.
 - Keep `SKILL.md`, `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, and `SERVER_INSTRUCTIONS` in `src/index.ts` aligned whenever behavior or defaults change.
-- Tag milestone releases (`v3.1.0`, etc.) after `pnpm build && pnpm test` pass cleanly.
